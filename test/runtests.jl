@@ -4442,6 +4442,84 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("derived globals")
+        @testset "derived globals" begin
+            # A global assignment whose text is unchanged but which reads a redefined struct
+            # or constant is evaluated again, in order and once.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "DerivedGlobals", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "DerivedGlobals.jl")
+                src = """
+                    module DerivedGlobals
+                    module Inner
+                    const X = 1
+                    end
+                    struct Design
+                        a::Float64
+                        b::Float64
+                    end
+                    const DIMS = length(fieldnames(Design))
+                    dims() = DIMS
+                    const BASE = 3
+                    const DERIVED = 2 * BASE
+                    "Documented, two steps from BASE."
+                    const CHAINED = DERIVED + 1
+                    chained() = CHAINED
+                    const QUALIFIED = Inner.X + 10
+                    const EVALS = Ref(0)
+                    const COUNTED = (EVALS[] += 1; BASE)
+                    const LOG = Int[]
+                    push!(LOG, BASE)
+                    include("across.jl")
+                    end
+                    """
+                write(fn, src)
+                # A file that no revision parses before BASE changes.
+                write(joinpath(dn, "across.jl"), "const ACROSS = BASE + 100\n")
+                sleep(mtimedelay)
+                @eval using DerivedGlobals
+                sleep(mtimedelay)
+                @test DerivedGlobals.DIMS == 2 && DerivedGlobals.CHAINED == 7 && DerivedGlobals.EVALS[] == 1
+                # A constant edit reaches CHAINED through DERIVED, and ACROSS in a file no revision
+                # parsed yet; no other statement runs again.
+                src = replace(src, "const BASE = 3" => "const BASE = 4")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedGlobals.DERIVED == 8 && DerivedGlobals.CHAINED == 9 && DerivedGlobals.chained() == 9
+                @test DerivedGlobals.COUNTED == 4 && DerivedGlobals.EVALS[] == 2
+                @test DerivedGlobals.LOG == [3] && DerivedGlobals.DIMS == 2 && DerivedGlobals.ACROSS == 104
+                @test occursin("two steps from BASE", string(@doc DerivedGlobals.CHAINED))
+                # A struct edit: DIMS reads `Design`.
+                src = replace(src, "    b::Float64\n" => "    b::Float64\n    c::Float64\n")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test fieldcount(DerivedGlobals.Design) == 3
+                @test DerivedGlobals.DIMS == 3 && DerivedGlobals.dims() == 3
+                @test DerivedGlobals.CHAINED == 9 && DerivedGlobals.EVALS[] == 2
+                # An edit of a constant and of an assignment that reads it evaluates that assignment once.
+                src = replace(src, "const BASE = 4" => "const BASE = 5")
+                src = replace(src, "(EVALS[] += 1; BASE)" => "(EVALS[] += 1; BASE + 0)")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedGlobals.COUNTED == 5 && DerivedGlobals.EVALS[] == 3 && DerivedGlobals.ACROSS == 105
+                # A qualified read of a constant in another module.
+                src = replace(src, "const X = 1" => "const X = 2")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedGlobals.QUALIFIED == 12 && DerivedGlobals.EVALS[] == 3
+            finally
+                rm_precompile("DerivedGlobals")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("type scan world-age (issue #993)")
         @testset "type scan world-age (issue #993)" begin
             # Enumerating the type tree for a struct revision must read bindings

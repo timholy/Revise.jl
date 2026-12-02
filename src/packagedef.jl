@@ -1919,6 +1919,154 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
     return revision_errors
 end
 
+# The expressions of `parsed` that the revision evaluates: those absent from the old source.
+function fresh_expressions(parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+    fresh = Set{Tuple{Module,RelocatableExpr}}()
+    for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+        mod_exs_infos_new isa ModuleExprsInfos || continue
+        for (mod, exs_infos) in mod_exs_infos_new
+            exs_infos_old = get(mod_exs_infos_old, mod, empty_exs_infos)
+            for rex in keys(exs_infos)
+                haskey(exs_infos_old, rex) || push!(fresh, (mod, rex))
+            end
+        end
+    end
+    return fresh
+end
+
+# Re-evaluation of global assignments whose source reads a global that a revision
+# changed, such as `const N = length(fieldnames(T))` after `T` gains a field, or
+# `const M = 2N` after `N` changes. The text of such an assignment is unchanged, so the
+# expression diff alone leaves its value stale. Requires `Base.delete_binding` (Julia
+# 1.12+) for `add_assigned_names!`, and binding partitions to redefine constants.
+@static if isdefined(Base, :delete_binding)
+    struct UnboundGlobal end   # the value of a global path unbound in some world
+
+    # A tracked top-level assignment and the global paths (`[:N]`, `[:Mod, :N]`) its source reads.
+    struct GlobalAssignment
+        mod::Module
+        exs_infos::ExprsInfos
+        rex::RelocatableExpr
+        pkgdata::PkgData
+        file::String
+        reads::Vector{Vector{Symbol}}
+    end
+
+    # The global paths that `ex` reads, or `nothing` when `ex` is no top-level assignment.
+    # Reads of the assigned names themselves are dropped.
+    function assignment_reads(ex::Expr)
+        uex = unwrap(ex)
+        isa(uex, Expr) && uex.head in (:const, :global, :(=)) || return nothing
+        assigned = add_assigned_names!(Set{Symbol}(), uex)
+        isempty(assigned) && return nothing
+        reads = add_global_reads!(Set{Vector{Symbol}}(), uex)
+        return [path for path in reads if !(length(path) == 1 && path[1] in assigned)]
+    end
+
+    # Add each symbol and dotted path (`A.B.c`) in `ex` outside quoted code. Local names
+    # count too: a local never names a changed global, unless it shadows one.
+    function add_global_reads!(reads::Set{Vector{Symbol}}, @nospecialize(ex))
+        path = global_path(ex)
+        if path !== nothing
+            push!(reads, path)
+        elseif isa(ex, Expr) && ex.head !== :quote
+            for a in ex.args
+                add_global_reads!(reads, a)
+            end
+        end
+        return reads
+    end
+
+    # `[:A, :B, :c]` for `A.B.c` or `[:c]` for `c`; `nothing` for anything else.
+    function global_path(@nospecialize(ex))
+        isa(ex, Symbol) && return [ex]
+        isexpr(ex, :., 2) || return nothing
+        a, b = (ex::Expr).args
+        isa(b, QuoteNode) && isa(b.value, Symbol) || return nothing
+        prefix = global_path(a)
+        return prefix === nothing ? nothing : push!(prefix, b.value::Symbol)
+    end
+
+    # The value of the global `path` in `mod` at `world`, or `UnboundGlobal()`.
+    function global_path_value(world::UInt, mod::Module, path::Vector{Symbol})
+        value = mod
+        for name in path
+            isa(value, Module) && Base.invoke_in_world(world, isdefinedglobal, value, name) || return UnboundGlobal()
+            value = Base.invoke_in_world(world, getglobal, value, name)
+        end
+        return value
+    end
+
+    # The tracked top-level assignments of modules whose mode evaluates assignments, in load
+    # order: packages as Julia loaded them, then files and expressions in source order.
+    function global_assignments()
+        order = Dict{Module,Int}(mod => i for (i, mod) in enumerate(Base.loaded_modules_array()))
+        rank(pkgdata::PkgData) = get(order, get(Base.loaded_modules, PkgId(pkgdata), nothing), typemax(Int))
+        assignments = GlobalAssignment[]
+        for pkgdata in sort!(collect(values(pkgdatas)); by=rank)
+            defaultmode = default_revise_mode(pkgdata)
+            for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+                for (mod, exs_infos) in fileinfo.mod_exs_infos
+                    revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
+                    for rex in keys(exs_infos)
+                        reads = assignment_reads(rex.ex)
+                        reads === nothing || isempty(reads) ||
+                            push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads))
+                    end
+                end
+            end
+        end
+        return assignments
+    end
+
+    # Evaluate again, in load order and once each, the tracked assignments whose reads
+    # changed since they last ran: since `world`, before the revision, or for an expression
+    # the revision evaluated (`parsed` holds it), since `evaluated_world`. Each check
+    # follows the evaluations before it, so `const M = 2N` sees the new `N`.
+    function reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}},
+            parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::IdSet{Type},
+            world::UInt, evaluated_world::UInt)
+        fresh = fresh_expressions(parsed)
+        # Only a redefined type or a new assignment changes a global that other source reads.
+        isempty(handled_types) && !any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh) &&
+            return revision_errors
+        # A file Revise never parsed can hold such a read; parse those of the revised packages
+        # whose source lies in a cache file. `@require` blocks have no cached source (#678).
+        for pkgdata in unique(first.(parsed))
+            for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+                is_requires_file(file) || isempty(fi.cachefile) || !is_not_populated(fi) || try_parse_from_cache!(pkgdata, file)
+            end
+        end
+        failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
+        for (; mod, exs_infos, rex, pkgdata, file, reads) in global_assignments()
+            seen = (mod, rex) in fresh ? evaluated_world : world
+            latest = Base.get_world_counter()
+            any(path -> global_path_value(seen, mod, path) !== global_path_value(latest, mod, path), reads) || continue
+            with_logger(_debug_logger) do
+                @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
+                try
+                    newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
+                    exs_infos[rex] = newexinfos
+                    replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                catch err
+                    # A later revision sees the deleted expression as new and evaluates it again.
+                    delete!(exs_infos, rex)
+                    bt = catch_backtrace()
+                    log_caught(err, bt, "ReevalAssignmentFailed"; deltainfo=(mod, rex))
+                    push!(revision_errors, (pkgdata, file))
+                    queue_errors[(pkgdata, file)] = (err, bt)
+                    push!(failures, (err, bt))
+                end
+            end
+        end
+        isempty(failures) || throw_deferred(first(failures)...)
+        return revision_errors
+    end
+else
+    reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}}, _parsed, ::IdSet{Type}, ::UInt, ::UInt) =
+        revision_errors
+end
+
 # Extract the singleton function instance from a method signature `Tuple{typeof(f), ...}`.
 # Returns `nothing` for constructors (`Type{T}`) or callable objects with no singleton instance.
 function sig_function(@nospecialize(sig))
@@ -2591,6 +2739,7 @@ function _revise(; throw::Bool=false)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
         evaluate_worklist!(pass)
+        evaluated_world = Base.get_world_counter()
         interrupt |= pass.interrupt
 
         # Evaluation above relies on stable `pkgdata.fileinfos` indices.
@@ -2621,6 +2770,9 @@ function _revise(; throw::Bool=false)
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
         isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, world, worker_ps)
+        # Assignments whose unchanged source reads a struct or constant redefined above.
+        __bpart__[] && !isempty(finished) &&
+            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world)
 
         # Error handling
         if interrupt
