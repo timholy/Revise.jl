@@ -1833,8 +1833,11 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
                             ret = Base._methods_by_ftype(sig, mt, -1, world)
                             isempty(ret) && continue
                             for match in ret
-                                if match.method in reeval_list
-                                    push!(reeval_infos, ReevalInfo(match.method, mod, exs_infos, rex, pkgdata, file))
+                                # `ret` also holds the more specific methods that intersect `sig`; only the
+                                # method `rex` defines has a signature type-equal to `sig`.
+                                method = match.method
+                                if method in reeval_list && sig <: method.sig && method.sig <: sig
+                                    push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                                     break
                                 end
                             end

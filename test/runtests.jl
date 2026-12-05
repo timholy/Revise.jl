@@ -4813,6 +4813,58 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (more specific sibling)")
+        @testset "struct revision (more specific sibling)" begin
+            # `price(::Work, ::Rule)` intersects the more specific `price(::Work, ::Plurality)`,
+            # which also names `Work`. The re-evaluation must delete the generic method itself,
+            # not its sibling, or the generic method keeps serving the old `Work`.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "StructSibling", "src")
+                mkpath(dn)
+                pkg_code_v1 = """
+                    module StructSibling
+                    abstract type Rule end
+                    struct Plurality <: Rule end
+                    struct Runoff <: Rule end
+                    struct Work; a::Int; end
+                    price(work::Work, ::Plurality) = work.a
+                    price(::Work, ::Rule) = 0
+                    end
+                    """
+                write(joinpath(dn, "StructSibling.jl"), pkg_code_v1)
+                sleep(mtimedelay)
+                @eval using StructSibling
+                sleep(mtimedelay)
+                w1 = StructSibling.Work(1)
+                @test StructSibling.price(w1, StructSibling.Runoff()) == 0
+
+                # Revision 2: only the struct changes
+                pkg_code_v2 = replace(pkg_code_v1, "struct Work; a::Int; end" => "struct Work; a::Int; b::Int; end")
+                write(joinpath(dn, "StructSibling.jl"), pkg_code_v2)
+                @yry()
+                w2 = @invokelatest StructSibling.Work(1, 2)
+                @test @invokelatest(StructSibling.price(w2, StructSibling.Plurality())) == 1
+                @test @invokelatest(StructSibling.price(w2, StructSibling.Runoff())) == 0
+                @test_throws MethodError @invokelatest(StructSibling.price(w1, StructSibling.Runoff()))
+                @test length(methods(StructSibling.price)) == 2
+
+                # Revision 3: the struct and the specific method's body change together
+                pkg_code_v3 = replace(pkg_code_v1, "= work.a" => "= 2work.a")
+                write(joinpath(dn, "StructSibling.jl"), pkg_code_v3)
+                @yry()
+                w3 = @invokelatest StructSibling.Work(1)
+                @test @invokelatest(StructSibling.price(w3, StructSibling.Plurality())) == 2
+                @test @invokelatest(StructSibling.price(w3, StructSibling.Runoff())) == 0
+                @test_throws MethodError @invokelatest(StructSibling.price(w2, StructSibling.Runoff()))
+                @test length(methods(StructSibling.price)) == 2
+            finally
+                rm_precompile("StructSibling")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (issue #1022)")
         @testset "struct revision (issue #1022)" begin
             # Editing only the default value of a `@kwdef` struct (or any other change
