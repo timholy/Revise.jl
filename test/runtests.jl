@@ -5225,7 +5225,10 @@ end
             testdir = newtestdir()
             dn = joinpath(testdir, "CacheHandle", "src")
             mkpath(dn)
-            write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 1\nend\n")
+            # The `precompile` gives the package image native code. Julia 1.14 installs an
+            # image without native code under a new name when it cannot replace the old one,
+            # which would pass here without showing whether a typical package can be rebuilt.
+            write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 1\nprecompile(chfun, ())\nend\n")
             id = Base.identify_package("CacheHandle")
             ret = Base.compilecache(id)
             cachefile = ret isa Tuple ? ret[1] : ret
@@ -5237,7 +5240,7 @@ end
                              Base.read_dependency_src(io, cachefile, srcname))
                 before = readsrc()
                 sleep(mtimedelay)
-                write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 2\nend\n")
+                write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 2\nprecompile(chfun, ())\nend\n")
                 sleep(mtimedelay)
                 rebuilt = try
                     Base.compilecache(id)          # the replacing rename, with our handle open
