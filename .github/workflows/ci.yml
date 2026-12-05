@@ -56,6 +56,9 @@ jobs:
     - name: populate_compiled
       if: ${{ matrix.os != 'windows-latest' }}
       run: julia -e 'include(joinpath("test", "populate_compiled.jl"))'
+      env:
+        # An automatic `Pkg.gc()` deletes the cache file this step renames
+        JULIA_PKG_GC_AUTO: false
     - uses: julia-actions/julia-runtest@latest
     - name: filewatching
       if: ${{ matrix.os == 'ubuntu-latest' && matrix.version != '1.0' }}
