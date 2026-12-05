@@ -1918,7 +1918,7 @@ end
         write(joinpath(dn, "file2.jl"), "f(::Ord1) = 1")
         sleep(mtimedelay)
         write(joinpath(dn, "file1.jl"), "struct Ord1 end")
-        @yry()
+        @yry(files=[joinpath(dn, "file1.jl"), joinpath(dn, "file2.jl")])
         @test Order1.f(Order1.Ord1()) == 1
 
         # A case in which order cannot be determined solely from file order
@@ -1941,7 +1941,7 @@ end
             """)
         sleep(mtimedelay)
         write(joinpath(dn, "file.jl"), "struct Ord2 end")
-        @yry()
+        @yry(files=[joinpath(dn, "Order2.jl"), joinpath(dn, "file.jl")])
         @test isempty(Revise.queue_errors)
         @test Order2.f(Order2.Ord2()) == 1
 
@@ -1967,7 +1967,7 @@ end
             struct Ord2 end
             struct Ord2a end
             """)
-        @yry()
+        @yry(files=[joinpath(dn3, "Order3.jl"), joinpath(dn, "file.jl")])
         @test Order3.g(Order2.Ord2a()) == 1
 
         rm_precompile("Order1")
@@ -2012,7 +2012,7 @@ end
             include("later.jl")
             end
             """)
-        @yry()
+        @yry(files=[joinpath(dn, "types.jl"), joinpath(dn, "IncOrder.jl")])
         @test isempty(Revise.queue_errors)
         @test IncOrder.total(IncOrder.PowerPen(2), 3) == 9
 
@@ -2032,7 +2032,7 @@ end
             include("later.jl")
             end
             """)
-        @yry()
+        @yry(files=[joinpath(dn, "later.jl"), joinpath(dn, "IncOrder.jl")])
         @test isempty(Revise.queue_errors)
         @test IncOrder.total(IncOrder.LogPen(), 1.0) == 0.0
 
@@ -2048,7 +2048,7 @@ end
             penalty(::LogPen, x) = log(x)
             penalty(::AbsPen, x) = abs(x)
             """)
-        @yry()
+        @yry(files=[joinpath(dn, "mid.jl"), joinpath(dn, "later.jl")])
         @test isempty(Revise.queue_errors)
         @test IncOrder.total(IncOrder.AbsPen(), -2) == 2
 
