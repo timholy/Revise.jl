@@ -12,5 +12,8 @@ paths = Base.find_all_in_cache_path(id)
 Pkg.rm("EponymTuples") # we don't need it anymore
 path = first(paths)
 base, ext = splitext(path)
-mv(path, base*"blahblah"*ext; force=true)
+extrapath = base*"blahblah"*ext
+mv(path, extrapath; force=true)
 Pkg.add(PackageSpec(name="EponymTuples"))
+# Fail here rather than run the tests without the extraneous file
+isfile(extrapath) || error("the extraneous cache file $extrapath was removed")
