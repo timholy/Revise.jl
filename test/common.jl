@@ -67,10 +67,20 @@ end
 # the usual cause of "revision not applied" CI flakes, so we warn. Tests that
 # legitimately expect no revision pass `expect_revision=false` to take the
 # timeout silently.
-function yry(; expect_revision::Bool=true)
-    status = timedwait(() -> !isempty(Revise.revision_queue), event_timeout; pollint=0.02)
+#
+# `files` lists absolute paths that must all be queued before the first revise.
+# Pass it when several files are written and must be revised in the same pass,
+# e.g. when one defines what another uses: otherwise the event of the first file
+# can satisfy the wait while the event of a later one is still in flight, and
+# the first revise evaluates the dependent file alone and fails. The drain below
+# cannot recover from that, since it stops at the first error.
+function yry(; expect_revision::Bool=true, files=())
+    status = timedwait(event_timeout; pollint=0.02) do
+        @lock Revise.revise_lock !isempty(Revise.revision_queue) && all(isqueued, files)
+    end
     if expect_revision && status === :timed_out
-        @warn "yry: timed out after $(event_timeout)s waiting for revision_queue; a filesystem event was likely dropped or delayed"
+        unqueued = @lock Revise.revise_lock filter(!isqueued, collect(files))
+        @warn "yry: timed out after $(event_timeout)s waiting for revision_queue; a filesystem event was likely dropped or delayed" unqueued
     end
     sleep(0.02)
     revise()
@@ -95,6 +105,11 @@ function yry(; expect_revision::Bool=true)
     end
     Revise.watching_files[] && sleep(mtimedelay)
 end
+# Whether the tracked file at absolute path `file` is in `revision_queue`. Call with
+# `Revise.revise_lock` held.
+isqueued(file) = any(((pkgdata, relfile),) -> normpath(Revise.basedir(pkgdata), relfile) == normpath(file),
+                     Revise.revision_queue)
+
 macro yry(args...)
     # Forward `@yry(expect_revision=false)` as a keyword argument, not a positional one.
     kws = [a isa Expr && a.head === :(=) ? Expr(:kw, a.args[1], a.args[2]) : a for a in args]
