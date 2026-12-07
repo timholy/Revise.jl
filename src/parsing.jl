@@ -145,3 +145,109 @@ function process_ex!(mod_exprs_sigs::ModuleExprsInfos, ex::Expr, filename::Abstr
     # return it like `include`. Only `:includet` mode evaluates; otherwise `nothing`.
     return lastval
 end
+
+# Revision from `Base.Syntax`
+# ===========================
+
+@static if (isdefined(Base, :JuliaLowering) && isdefined(Base, :Syntax) &&
+            hasmethod(Base.parse_input_line, Tuple{String}, (:filename, :mod, :type)))
+    lowers_syntax() = Core._lower === Base.JuliaLowering.core_lowering_hook
+else
+    lowers_syntax() = false
+end
+
+# The source of a file that the revision under way parsed, and the statements of the source
+# that Revise may evaluate, as `(syntax, line, ex)` with `ex` converted from `syntax`, which
+# are collected when first needed
+mutable struct RevisionSource
+    const source::LoweredSource
+    const mod::Module
+    statements::Union{Nothing,Vector{Tuple{Any,Int,Expr}}}
+end
+
+const revision_sources = Dict{String,RevisionSource}()
+
+function record_revision_source!(filename::String, text::String, mod::Module)
+    lowers_syntax() || return nothing
+    revision_sources[filename] = RevisionSource(LoweredSource(filename, text), mod, nothing)
+    return nothing
+end
+
+function revision_statements!(rs::RevisionSource)
+    statements = rs.statements
+    statements === nothing || return statements
+    statements = rs.statements = Tuple{Any,Int,Expr}[]
+    (; filename, text) = rs.source
+    root = Base.parse_input_line(text; filename, mod=rs.mod, type=Base.Syntax)
+    root isa Base.Syntax || return statements
+    line_starts = Int[1]
+    for (i, c) in pairs(codeunits(text))
+        c == UInt8('\n') && push!(line_starts, i + 1)
+    end
+    collect_revision_statements!(statements, root, line_starts)
+    return statements
+end
+
+# Collect the statements that `ExprSplitter` splits a file into, including the blocks it does
+# not descend into, and the definitions that docstrings document
+function collect_revision_statements!(statements::Vector{Tuple{Any,Int,Expr}}, st, line_starts::Vector{Int})
+    for child in Base.children(st)
+        head = Base.head(child)
+        if head === :module
+            collect_revision_statements!(statements, Base.children(child)[end], line_starts)
+            continue
+        elseif head === :toplevel
+            collect_revision_statements!(statements, child, line_starts)
+            continue
+        elseif head === :error || head === :incomplete || Base.is_leaf(child)
+            continue
+        end
+        sr = Base.sourceref(child)
+        sr isa Base.SourceRef || continue
+        line = searchsortedlast(line_starts, Int(sr.first_byte))
+        push!(statements, (child, line, Base.syntax_to_expr(child)))
+        if head === :block
+            collect_revision_statements!(statements, child, line_starts)
+        elseif head === :macrocall
+            target = Base.children(child)[end]
+            Base.is_leaf(target) && continue
+            tsr = Base.sourceref(target)
+            tsr isa Base.SourceRef || continue
+            push!(statements, (target, searchsortedlast(line_starts, Int(tsr.first_byte)),
+                               Base.syntax_to_expr(target)))
+        end
+    end
+    return statements
+end
+
+"""
+    revision_syntax(ex::Expr) -> Union{Nothing,Pair{Base.Syntax,LoweredSource}}
+
+The `Base.Syntax` of the statement `ex` of the source parsed for the revision under way, and
+that source, if `ex` is the unmodified statement parsed from the source, so that lowering the
+`Base.Syntax` is equivalent to lowering `ex`.
+"""
+function revision_syntax(ex::Expr)
+    lowers_syntax() || return nothing
+    if ((ex.head === :block || ex.head === :toplevel) && length(ex.args) == 2 &&
+        ex.args[1] isa LineNumberNode && ex.args[2] isa Expr)
+        # a statement that `ExprSplitter` wraps with its line
+        lnn = ex.args[1]::LineNumberNode
+        stmt, line = ex.args[2]::Expr, lnn.line
+    else
+        # e.g. the definition a docstring documents, which only its line numbers locate
+        lnn = firstline(ex)
+        lnn isa LineNumberNode || return nothing
+        stmt, line = ex, nothing
+    end
+    file = lnn.file
+    file isa Symbol || return nothing
+    rs = get(revision_sources, String(file), nothing)
+    rs === nothing && return nothing
+    for (st, stline, stex) in revision_statements!(rs)
+        if (line === nothing || stline == line) && stex == stmt
+            return Pair{Base.Syntax,LoweredSource}(st, rs.source)
+        end
+    end
+    return nothing
+end

@@ -1171,7 +1171,8 @@ function eval_rex(rex_new::RelocatableExpr, exs_infos_old::ExprsInfos, mod::Modu
             # ex is not present in old
             @debug titlecase(String(mode)) _group="Action" time=time() deltainfo=(mod, ex, mode)
             # Revised signatures may depend on new namespace statements.
-            exinfos, includes, thunk = eval_with_signatures(mod, ex; mode, eval_namespace=true)  # All signatures defined by `ex`
+            exinfos, includes, thunk = eval_with_signatures(mod, ex; mode, eval_namespace=true,
+                syntax=revision_syntax(ex))  # All signatures defined by `ex`
             if !isexpr(thunk, :thunk)
                 thunk = ex
             end
@@ -1243,10 +1244,18 @@ function eval_new!(mod_exs_infos_new::ModuleExprsInfos, mod_exs_infos_old::Modul
     return mod_exs_infos_new, includes
 end
 
-# Eval and insert into CodeTracking data
-function eval_with_signatures(mod::Module, ex::Expr; mode::Symbol=:eval, kwargs...)
+# Eval and insert into CodeTracking data. `syntax`, if given, is the `Base.Syntax` of `ex` and
+# its source (see `revision_syntax`), which is lowered instead of `ex`.
+function eval_with_signatures(mod::Module, ex::Expr; mode::Symbol=:eval,
+                              syntax::Union{Nothing,Pair}=nothing, kwargs...)
     exinfo = ExInfo(ex)
-    _, thk = methods_by_execution!(exinfo, mod, ex; mode, kwargs...)
+    if syntax === nothing
+        _, thk = methods_by_execution!(exinfo, mod, ex; mode, kwargs...)
+    else
+        st, source = syntax
+        _, thk = methods_by_execution!(Compiled(), exinfo, mod, st; mode, kwargs...)
+        map!(si -> replace_extended_data(si, :Revise, source), exinfo.allsigs, exinfo.allsigs)
+    end
     exinfos = Union{SigInfo,TypeInfo}[]
     append!(exinfos, exinfo.allsigs, exinfo.typeinfos)
     return exinfos, exinfo.includes, thk
@@ -1619,8 +1628,17 @@ function parse_for_revision(pkgdata::PkgData, file::AbstractString, idx::Int)
         end
     end
     topmod = first(keys(mod_exs_infos_old))
-    fileok = file_exists(String(filep)::String)
-    pr = fileok ? parse_and_maybe_eval_source(filep, topmod; mapexpr=fi.mapexpr) : ParseResult(ModuleExprsInfos(topmod), true)
+    filep = String(filep)::String
+    fileok = file_exists(filep)
+    pr = if fileok && isfile(filep)
+        src = read(filep, String)
+        record_revision_source!(filep, src, topmod)
+        parse_and_maybe_eval_source!(ModuleExprsInfos(topmod), src, filep, topmod; mapexpr=fi.mapexpr)
+    elseif fileok
+        parse_and_maybe_eval_source(filep, topmod; mapexpr=fi.mapexpr)
+    else
+        ParseResult(ModuleExprsInfos(topmod), true)
+    end
     return pr, mod_exs_infos_old, fileok
 end
 
@@ -2450,6 +2468,7 @@ function _revise(; throw::Bool=false)
 
     @lock revise_lock begin
         have_queue_errors = !isempty(queue_errors)
+        empty!(revision_sources)
 
         # Julia 1.12+: when bindings switch to a new type, we need to re-evaluate method
         # definitions using the new binding resolution.

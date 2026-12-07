@@ -83,6 +83,21 @@ end
 
 CodeTracking.MethodInfoKey(si::SigInfo) = MethodInfoKey(si.mt, si.sig)
 
+"""
+    LoweredSource(filename::String, text::String)
+
+The text of the file `filename` that Revise lowered the code of a revision from.
+
+When JuliaLowering is active, Revise lowers the code it evaluates for a revision from
+`Base.Syntax`, so that the methods it defines record the byte ranges of their code in their
+debug information. These byte ranges refer to `text`, which the `SigInfo`s of the methods
+hold as their `:Revise` extended data (see [`get_extended_data`](@ref)).
+"""
+struct LoweredSource
+    filename::String
+    text::String
+end
+
 struct TypeInfo
     typname::Core.TypeName
     ext::ExtendedData

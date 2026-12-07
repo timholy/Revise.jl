@@ -2850,6 +2850,54 @@ end
         pop!(LOAD_PATH)
     end
 
+    do_test("Byte ranges of revised code") && Revise.lowers_syntax() &&
+    @testset "Byte ranges of revised code" begin
+        testdir = newtestdir()
+        modname = "ByteRangeMod"
+        dn = joinpath(testdir, modname, "src")
+        mkpath(dn)
+        write(joinpath(dn, modname*".jl"), "module $modname include(\"incl.jl\") end")
+        write(joinpath(dn, "incl.jl"), """
+            foo(x) = x + 1
+            \"\"\"doc\"\"\"
+            bar(x) = x + 2
+            """)
+        sleep(mtimedelay)
+        @eval using ByteRangeMod
+        sleep(mtimedelay)
+        src = """
+            # a new line
+            foo(x) = x + 10
+            \"\"\"doc\"\"\"
+            bar(x) = x + 20
+            """
+        write(joinpath(dn, "incl.jl"), src)
+        @yry()
+        @test ByteRangeMod.foo(1) == 11
+        @test ByteRangeMod.bar(1) == 21
+        siginfos = Revise.SigInfo[]
+        for fi in Revise.pkgdatas[Base.PkgId(ByteRangeMod)].fileinfos,
+            (_, exs_infos) in fi.mod_exs_infos, (_, exinfos) in exs_infos
+            exinfos === nothing || append!(siginfos, filter(e -> e isa Revise.SigInfo, exinfos))
+        end
+        for (f, line) in ((ByteRangeMod.foo, 2), (ByteRangeMod.bar, 4))
+            m = only(methods(f))
+            ci = Base.uncompressed_ast(m)
+            linetext = split(src, '\n')[line]
+            # the debug information locates the code in the revised source
+            @test any(eachindex(ci.code)) do pc
+                loc = Base.Compiler.source_location(ci.debuginfo, pc)
+                loc.byte > 0 && loc.line == line &&
+                    occursin(String(codeunits(src)[loc.byte:loc.byte_end]), linetext)
+            end
+            siginfo = only(filter(si -> si.sig === m.sig, siginfos))
+            ext = Revise.get_extended_data(siginfo, :Revise)
+            @test ext !== nothing && ext.data isa Revise.LoweredSource && ext.data.text == src
+        end
+        rm_precompile(modname)
+        pop!(LOAD_PATH)
+    end
+
     do_test("Line numbers in backtraces and warnings") && @testset "Line numbers in backtraces and warnings" begin
         filename = randtmp() * ".jl"
         write(filename, """
