@@ -8574,6 +8574,12 @@ do_test("Frozen world") && @testset "Frozen world" begin
         isempty(leaked) || (leaks[(f, argtypes)] = leaked)
     end
     @test isempty(leaks)
+
+    # `_add_require` runs inside the pin, but the pin is set after other packages have loaded:
+    # registering a `@require` block must not depend on the code that revises either.
+    seen = static_invoke_closure!(Set{Core.MethodInstance}(),
+                                  code_typed(Revise._add_require, (String, Module, String, String, Expr); optimize=true))
+    @test :revise_file_now ∉ [mi.def.name for mi in seen]
 end
 
 do_test("Frozen world user-code frame") && @testset "Frozen world user-code frame" begin
@@ -8763,21 +8769,33 @@ do_test("startup precompilation") && @testset "startup precompilation" begin
     # which bypasses the precompile image and makes everything compile at load.
     julia = Base.julia_cmd().exec[1]
     proj = dirname(Base.active_project())
-    loadfile = tempname()
-    write(loadfile, "using Revise\n")
-    tracefile = tempname()
+    # Methods of the kinds that packages loaded before Revise commonly add (for example `any`
+    # by FillArrays and StaticArrays, `convert` by FilePathsBase, `match` by CommonMark) must
+    # not invalidate `__init__`.
+    foreign = """
+        struct Foreign end
+        Base.any(f::Function, ::Foreign) = false
+        Base.convert(::Type{String}, ::Foreign) = ""
+        Base.Symbol(::Foreign) = :foreign
+        Base.match(::Regex, ::Foreign) = nothing
+        """
     code = "exit()"
-    try
-        run(pipeline(`$julia --startup-file=no --project=$proj --pkgimages=yes -i -L $loadfile --trace-compile=$tracefile -e $code`;
-                        stdin=devnull, stdout=devnull, stderr=devnull))
-        # `--trace-compile` only creates the file once something compiles; an
-        # absent file therefore means nothing compiled at all, which is the
-        # best possible outcome here.
-        trace = isfile(tracefile) ? read(tracefile, String) : ""
-        @test !occursin("Revise.", trace)
-    finally
-        rm(loadfile; force=true)
-        rm(tracefile; force=true)
+    for (preamble, notcompiled) in (("", "Revise."), (foreign, "Revise.__init__"))
+        loadfile = tempname()
+        write(loadfile, preamble, "using Revise\n")
+        tracefile = tempname()
+        try
+            run(pipeline(`$julia --startup-file=no --project=$proj --pkgimages=yes -i -L $loadfile --trace-compile=$tracefile -e $code`;
+                            stdin=devnull, stdout=devnull, stderr=devnull))
+            # `--trace-compile` only creates the file once something compiles; an
+            # absent file therefore means nothing compiled at all, which is the
+            # best possible outcome here.
+            trace = isfile(tracefile) ? read(tracefile, String) : ""
+            @test !occursin(notcompiled, trace)
+        finally
+            rm(loadfile; force=true)
+            rm(tracefile; force=true)
+        end
     end
 end
 

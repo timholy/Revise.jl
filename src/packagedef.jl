@@ -3354,13 +3354,15 @@ function __init__()
                  To fix this, try deleting Revise's cache files in $(revise_cache_dir()), then restart Julia and load Revise.
                  If this doesn't fix the problem, please report an issue at https://github.com/timholy/Revise.jl/issues."""
     end
+    # Preferences are untyped. Keep the calls on their values concrete or behind `frozen`, so
+    # that `convert` and `Symbol` methods of other packages do not invalidate `__init__`.
     excluded = Preferences.@load_preference("dont_watch_packages", String[])
     for pkg in excluded
-        push!(dont_watch_pkgs, Symbol(pkg))
+        push!(dont_watch_pkgs, frozen(Symbol, pkg)::Symbol)
     end
     silenced = Preferences.@load_preference("silenced_packages", String[])
     for pkg in silenced
-        push!(silence_pkgs, pkg)
+        push!(silence_pkgs, pkg::String)
     end
     __bpart__[] = Base.VERSION >= v"1.12.0-DEV.2047" && Preferences.@load_preference("revise_structs", true)
     polling = get(ENV, "JULIA_REVISE_POLL", "0")

@@ -335,6 +335,8 @@ revising is queued on [`Revise.revision_queue`](@ref).
 """
 function maybe_add_includes_to_pkgdata!(pkgdata::PkgData, file::AbstractString, includes; eval_now::Bool=false,
                                         revise::Function=revise_file_now)
+    # `revise` is called through `frozen` so that callers which only register files, like
+    # `_add_require`, carry no inference edges into the revision engine.
     for (mod, mapexpr, inc) in includes
         inc = joinpath(splitdir(file)[1], inc)
         incrp = relpath(inc, pkgdata)
@@ -361,7 +363,7 @@ function maybe_add_includes_to_pkgdata!(pkgdata::PkgData, file::AbstractString, 
             # the file's methods) cannot be trusted — so bring the file current
             # before re-arming the watch.
             if !iswatched(pkgdata, incrp)
-                revise(pkgdata, incrp, current_idx)
+                frozen(revise, pkgdata, incrp, current_idx)
                 init_watching(pkgdata, (incrp,))
             end
         elseif stale_idx != 0
@@ -377,7 +379,7 @@ function maybe_add_includes_to_pkgdata!(pkgdata::PkgData, file::AbstractString, 
             # Re-diff the file under the new transform so the session catches up with
             # the new effective source.
             if eval_now
-                revise(pkgdata, incrp, stale_idx)
+                frozen(revise, pkgdata, incrp, stale_idx)
             else
                 @lock revise_lock push!(revision_queue, (pkgdata, incrp))
             end
@@ -399,7 +401,7 @@ function maybe_add_includes_to_pkgdata!(pkgdata::PkgData, file::AbstractString, 
                     # revising it evaluates the whole file and registers the files it
                     # `include`s. If that fails, the record stays empty, and a retry or
                     # an edit to the file evaluates it again from the start.
-                    revise(pkgdata, incrp, length(pkgdata.fileinfos))
+                    frozen(revise, pkgdata, incrp, length(pkgdata.fileinfos))
                 else
                     parse_and_maybe_eval_source!(fi.mod_exs_infos, fullfile, mod; mapexpr)
                 end
@@ -604,8 +606,9 @@ function deferrable_require!(includes, expr::Expr)
     if expr.head === :call
         callee = expr.args[1]
         if is_some_include(callee)
-            if isa(expr.args[2], AbstractString)
-                push!(includes, expr.args[2])
+            path = expr.args[2]
+            if isa(path, AbstractString)
+                push!(includes, include_filename(path))
             else
                 return true
             end
@@ -911,7 +914,9 @@ function watch_manifest(mfile::String)
                                 ## The package directory has changed
                                 @debug "Pkg" _group="pathswitch" oldpath=basedir(pkgdata) newpath=pkgdir
                                 push!(pathreplacements, basedir(pkgdata)=>pkgdir)
-                                switch_basepath(pkgdata, pkgdir)
+                                # through `frozen`: `__init__` and `watch_package` start this
+                                # task and would otherwise carry edges into the revision engine
+                                frozen(switch_basepath, pkgdata, pkgdir)
                             end
                         end
                     end
@@ -919,7 +924,7 @@ function watch_manifest(mfile::String)
                     for (oldpath, newpath) in pathreplacements
                         for (_, pkgdata) in pkgdatas
                             if samefile(basedir(pkgdata), oldpath)
-                                switch_basepath(pkgdata, newpath)
+                                frozen(switch_basepath, pkgdata, newpath)
                             end
                         end
                     end

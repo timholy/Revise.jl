@@ -665,9 +665,14 @@ function _methods_by_execution!(
                             frame.framedata.ssavalues[pc0] : nothing
                         if mode === :sigs && groupresult isa Tuple
                             for typ in groupresult
-                                if typ isa Type && !any(@nospecialize(old) -> old === typ, oldtypes)
-                                    push!(new_types, Base.unwrap_unionall(typ))
+                                typ isa Type || continue
+                                # Not `any(f, oldtypes)`: `oldtypes` is not inferred, so any
+                                # package that defines an `any` method would invalidate this.
+                                isnew = true
+                                for old in oldtypes
+                                    isnew &= old !== typ
                                 end
+                                isnew && push!(new_types, Base.unwrap_unionall(typ))
                             end
                         end
                     end
