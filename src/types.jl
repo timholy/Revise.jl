@@ -262,11 +262,12 @@ ModuleExprsInfos(mod::Module) = ModuleExprsInfos(mod=>ExprsInfos())
 Base.isempty(fm::ModuleExprsInfos) = length(fm) == 1 && isempty(first(values(fm)))
 
 """
-    FileInfo(mod_exs_infos::ModuleExprsInfos, cachefile=""; mapexpr=identity)
+    FileInfo(mod_exs_infos::ModuleExprsInfos, cachefile=""; mapexpr=identity, extracted=false)
 
 Structure to hold the per-module expressions found when parsing a
 single file.
 `mod_exs_infos` holds the [`Revise.ModuleExprsInfos`](@ref) for the file.
+Pass `extracted=true` if it already holds the signatures the expressions define.
 
 `mapexpr` is the transform passed to `include(mapexpr, filename)` when the file was
 included (`identity` for plain `include`). Parsing the file for revision applies the
@@ -294,8 +295,8 @@ struct FileInfo
     extracted::Base.RefValue{Bool}                     # true if signatures have been processed from mod_exs_infos
     parsed::Base.RefValue{Bool}                        # true if mod_exs_infos have been parsed from cachefile
 end
-FileInfo(mod_exs_infos::ModuleExprsInfos, cachefile="", cachefilename=""; mapexpr::Function=identity, cachesrcid=nothing) =
-    FileInfo(mod_exs_infos, mapexpr, cachefile, cachefilename, cachesrcid, Tuple{Module,Expr}[], Ref(false), Ref(false))
+FileInfo(mod_exs_infos::ModuleExprsInfos, cachefile="", cachefilename=""; mapexpr::Function=identity, cachesrcid=nothing, extracted::Bool=false) =
+    FileInfo(mod_exs_infos, mapexpr, cachefile, cachefilename, cachesrcid, Tuple{Module,Expr}[], Ref(extracted), Ref(false))
 
 """
     FileInfo(mod::Module, cachefile="", cachefilename=""; mapexpr=identity, cachesrcid=nothing)
