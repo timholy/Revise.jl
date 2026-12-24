@@ -3211,7 +3211,8 @@ end
         @test MethDel.hasdestructure2(0, (3, "hi")) == "hihihi"
         @test Base.revisefoo(1.0) == 1
         @test Base.revisefoo(1) == 2
-        @test Base.revisefoo(MethDel.Private()) == 3
+        private = MethDel.Private()
+        @test Base.revisefoo(private) == 3
         @test MethDel.dfltargs(Int8(2)) == 3.0f0
         @test MethDel.dfltargs(Int8(2), 5) == 8.0f0
         @test MethDel.dfltargs(Int8(2), 5, -17.0f0) == -10.0f0
@@ -3264,7 +3265,8 @@ end
         @test_throws MethodError MethDel.hasdestructure2(0, (3, "hi"))
         @test Base.revisefoo(1.0) == 1
         @test_throws MethodError Base.revisefoo(1)
-        @test_throws MethodError Base.revisefoo(MethDel.Private())
+        @test_throws MethodError Base.revisefoo(private)
+        Revise.__bpart__[] && @test !isdefined(MethDel, :Private)
         @test MethDel.dfltargs(Int8(2)) == 3.0f0
         @test MethDel.dfltargs(Int8(2), (5,-17.0f0)) == -10.0f0
         @test_throws MethodError MethDel.dfltargs(Int8(2), 5) == 8.0f0
@@ -5067,6 +5069,102 @@ end
             finally
                 empty!(Revise.queue_errors)
                 rm_precompile("FailedDependent")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("Retract removed types")
+        @testset "Retract removed types" begin
+            testdir = newtestdir()
+            dn = joinpath(testdir, "RetractTypes", "src")
+            mkpath(dn)
+            typesfile, movedfile, usersfile = map(f -> joinpath(dn, f), ("types.jl", "moved.jl", "users.jl"))
+            write(joinpath(dn, "RetractTypes.jl"), """
+                module RetractTypes
+                module Src
+                export Shadow
+                struct Shadow end
+                end
+                using .Src
+                include("types.jl")
+                include("moved.jl")
+                include("users.jl")
+                end
+                """)
+            write(typesfile, """
+                struct Old; x::Int; end
+                abstract type OldAbstract end
+                primitive type OldPrimitive 8 end
+                Base.@kwdef struct OldKwdef; a::Int = 1; end
+                struct Param{T} <: OldAbstract; x::T; end
+                struct Shadow end
+                struct ToFunction; x::Int; end
+                struct Moved; x::Int; end
+                struct MovedToNew; x::Int; end
+                abstract type AbstractMovedToNew end
+                struct WrappedInMacro; x::Int; end
+                """)
+            write(movedfile, "\n")
+            write(usersfile, """
+                f(::Old) = 1
+                g(::OldAbstract) = 1
+                """)
+            sleep(mtimedelay)
+            @eval using RetractTypes
+            sleep(mtimedelay)
+            getlatest(name) = @invokelatest getglobal(RetractTypes, name)
+            calllatest(name, args...) = @invokelatest getlatest(name)(args...)
+            errorfiles() = sort!([basename(file) for (_, file) in keys(Revise.queue_errors)])
+            survivors = (:Moved, :MovedToNew, :AbstractMovedToNew, :WrappedInMacro)
+            before = map(getlatest, survivors)
+            try
+                # `new.jl` is not known to Revise until `types.jl` has been evaluated
+                write(joinpath(dn, "new.jl"), """
+                    struct MovedToNew; x::Int; end
+                    abstract type AbstractMovedToNew end
+                    """)
+                newtypes = """
+                    struct New; x::Int; end
+                    abstract type NewAbstract end
+                    struct Param{T} <: NewAbstract; x::T; end
+                    ToFunction(x) = New(x)
+                    include("new.jl")
+                    Base.@kwdef struct WrappedInMacro; x::Int; end
+                    """
+                write(typesfile, newtypes)
+                write(movedfile, "struct Moved; x::Int; end\n")
+                write(usersfile, """
+                    f(::New) = 2
+                    g(::NewAbstract) = 2
+                    """)
+                yry(; files=(typesfile, movedfile, usersfile))
+                @test isempty(Revise.queue_errors)
+                for name in (:Old, :OldAbstract, :OldPrimitive, :OldKwdef)
+                    @test !@invokelatest(isdefined(RetractTypes, name))
+                end
+                @test getlatest(:Shadow) === RetractTypes.Src.Shadow
+                @test getlatest(:ToFunction) isa Function
+                @test calllatest(:ToFunction, 1) isa getlatest(:New)
+                @test all(map(===, before, map(getlatest, survivors)))
+                @test calllatest(:f, calllatest(:New, 1)) == 2
+                @test calllatest(:g, calllatest(:Param, 1)) == 2
+
+                # Code that still uses a removed type fails, as it would in a new session
+                write(typesfile, replace(newtypes, "New;" => "Newer;", "New(x)" => "Newer(x)", "NewAbstract" => "NewerAbstract"))
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") match_mode=:any yry()
+                @test errorfiles() == ["users.jl"]
+                write(usersfile, """
+                    f(::Newer) = 3
+                    g(::NewerAbstract) = 3
+                    """)
+                yry()
+                @test isempty(Revise.queue_errors)
+                @test calllatest(:f, calllatest(:Newer, 1)) == 3
+                @test calllatest(:g, calllatest(:Param, 1)) == 3
+            finally
+                empty!(Revise.queue_errors)
+                rm_precompile("RetractTypes")
                 pop!(LOAD_PATH)
             end
         end
