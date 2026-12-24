@@ -1447,6 +1447,114 @@ end
         pop!(LOAD_PATH)
     end
 
+    do_test("Definitions replaced by imports") && isdefined(Base, :delete_binding) &&
+            @testset "Definitions replaced by imports" begin
+        testdir = newtestdir()
+        dn = joinpath(testdir, "ReplacedDefs", "src")
+        mkpath(dn)
+        fn = joinpath(dn, "ReplacedDefs.jl")
+        replacedsrc(moreA, bodyB) = """
+            module ReplacedDefs
+            module A
+            export exported
+            helper(x; k=1) = 2x*k
+            extended(x) = 2x
+            exported(x) = 2x
+            struct Struct; x::Int; end
+            abstract type Abstract end
+            $moreA
+            end
+            module B
+            $bodyB
+            struct Sub <: Abstract end
+            usestruct(::Struct) = 1
+            useabstract(::Abstract) = 1
+            usefunction(::typeof(helper)) = 1
+            callhelper(x) = helper(x; k=2)
+            extended(x::String; k=1) = k
+            function declared end
+            end
+            module C
+            using ..B: helper
+            callhelper(x) = helper(x)
+            end
+            end
+            """
+        write(fn, replacedsrc("", """
+            helper(x; k=1) = 3x*k
+            exported(x) = 3x
+            moved(x) = 3x
+            declared(x) = 3x
+            variable(x) = 3x
+            struct Struct; x::Int; end
+            abstract type Abstract end
+            include("old.jl")
+            """))
+        write(joinpath(dn, "old.jl"), "fromnew(x) = 3x\n")
+        # `fromnew` is imported in a file that is first `include`d by the edit
+        write(joinpath(dn, "new.jl"), "using ..A: fromnew\n")
+        sleep(mtimedelay)
+        @eval using ReplacedDefs
+        sleep(mtimedelay)
+        @test ReplacedDefs.B.callhelper(1) == 6
+        @test ReplacedDefs.C.callhelper(1) == 3
+        importtypes = Revise.__bpart__[] ? "using ..A: Struct, Abstract" :
+            "struct Struct; x::Int; end\nabstract type Abstract end"
+        write(fn, replacedsrc("""
+            export moved, declared
+            moved(x) = 3x
+            declared(x) = 2x
+            fromnew(x) = 2x
+            """, """
+            using ..A
+            using ..A: helper
+            import ..A: extended
+            $importtypes
+            variable = 7
+            include("new.jl")
+            """))
+        logs, _ = Test.collect_test_logs() do
+            yry()
+        end
+        @test isempty(Revise.queue_errors)
+        @test any(log -> occursin("re-imported `exported`", log.message), logs)
+        A, B = ReplacedDefs.A, ReplacedDefs.B
+        getlatest(M, name) = @invokelatest getglobal(M, name)
+        for name in (:helper, :extended, :exported, :moved, :fromnew)
+            @test getlatest(B, name) === getlatest(A, name)
+        end
+        @test @invokelatest(B.callhelper(1)) == 4
+        @test @invokelatest(ReplacedDefs.C.callhelper(1)) == 2
+        @test @invokelatest(B.usefunction(A.helper)) == 1
+        # The unchanged method of `B.extended` now extends `A.extended`
+        @test @invokelatest(A.extended(1)) == 2
+        @test @invokelatest(A.extended("a"; k=5)) == 5
+        # Still declared by `function declared end`
+        @test parentmodule(getlatest(B, :declared)) === B
+        @test getlatest(B, :variable) == 7
+        if Revise.__bpart__[]
+            @test getlatest(B, :Struct) === A.Struct
+            @test getlatest(B, :Abstract) === A.Abstract
+            @test @invokelatest(B.usestruct(A.Struct(1))) == 1
+            @test getlatest(B, :Sub) <: A.Abstract
+            @test @invokelatest(B.useabstract(@invokelatest(B.Sub()))) == 1
+        end
+
+        # A function that Revise cannot define again is not replaced
+        write(joinpath(testdir, "replaceddefs_script.jl"), "scriptf() = 1\n")
+        Core.eval(Main, :(untrackedfunction() = :untracked))
+        includet(joinpath(testdir, "replaceddefs_script.jl"))
+        Core.eval(Main, :(module UntrackedSource; untrackedfunction() = :imported; end))
+        sleep(mtimedelay)
+        write(joinpath(testdir, "replaceddefs_script.jl"), "using .UntrackedSource: untrackedfunction\nscriptf() = 2\n")
+        @yry()
+        @test Main.scriptf() == 2
+        @test Main.untrackedfunction() === :untracked
+
+        rm_precompile("ReplacedDefs")
+        pop!(LOAD_PATH)
+    end
+
     do_test("Global binding invalidation") && Base.VERSION >= v"1.14.0-DEV" &&
             @testset "Global binding invalidation" begin
         # Julia 1.14 propagates local-inference binding dependencies to compiled callers.
