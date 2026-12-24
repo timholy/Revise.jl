@@ -43,11 +43,12 @@ function all_named_types(world::UInt=Base.get_world_counter())
         push!(seen, m)
         # `unsorted_names` skips the per-module name sort that `names` does; since
         #  the result is an unordered set, order is irrelevant here.
-        for s in Base.unsorted_names(m; all=true)
-            # Read bindings at `world` (the revision's pre-deletion snapshot). With Revise's own
-            # dispatch pinned to its frozen init world (issue #552), a plain access would miss or
-            # stale-read types defined or redefined after Revise initialized.
-            (!Base.isdeprecated(m, s) && Base.invoke_in_world(world, isdefinedglobal, m, s)) || continue
+        #
+        # List names and read bindings at `world` (the revision's pre-deletion snapshot). With
+        # Revise's own dispatch pinned to its frozen init world (issue #552), a plain access
+        # would miss or stale-read types defined or redefined after Revise initialized.
+        for s in Base.invoke_in_world(world, Base.unsorted_names, m; all=true)
+            (!Base.invoke_in_world(world, Base.isdeprecated, m, s) && Base.invoke_in_world(world, isdefinedglobal, m, s)) || continue
             t = Base.invoke_in_world(world, getglobal, m, s)
             if t isa Type
                 dt = Base.unwrap_unionall(t)
