@@ -4981,6 +4981,91 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (new uses of dependents)")
+        @testset "struct revision (new uses of dependents)" begin
+            # `B` is redefined only because its field type `A` is. Code evaluated in the same
+            # revision must use the new `B`, although the file defining `B` is not edited.
+            testdir = newtestdir()
+            a1, a2 = "struct A; x::Int; end\n", "struct A; x::Int; y::Int; end\n"
+            b = "struct B; a::A; end\n"
+            use1 = """
+                body(b::B) = 1
+                kwbody(; b::B) = 1
+                """
+            use2 = """
+                body(b::B) = 2
+                kwbody(; b::B) = 2
+                newmethod(b::B) = 3
+                struct C; b::B; end
+                newtype(c::C) = 4
+                const newconst = B(A(1, 2))
+                """
+            getlatest(M, name) = @invokelatest getglobal(M, name)
+            calllatest(M, name, args...; kwargs...) = @invokelatest getlatest(M, name)(args...; kwargs...)
+            nmethods(M, name) = length(@invokelatest methods(getlatest(M, name)))
+            function check(M)
+                x = calllatest(M, :B, calllatest(M, :A, 1, 2))
+                @test calllatest(M, :body, x) == 2
+                @test calllatest(M, :kwbody; b=x) == 2
+                @test calllatest(M, :newmethod, x) == 3
+                @test calllatest(M, :newtype, calllatest(M, :C, x)) == 4
+                @test getlatest(M, :newconst) isa getlatest(M, :B)
+                @test nmethods(M, :body) == 1
+            end
+            try
+                dn = joinpath(testdir, "StructNewUses", "src")
+                mkpath(dn)
+                write(joinpath(dn, "StructNewUses.jl"), """
+                    module StructNewUses
+                    module OneFile
+                    include("onefile.jl")
+                    end
+                    include("a.jl")
+                    include("b.jl")
+                    include("use.jl")
+                    end
+                    """)
+                write(joinpath(dn, "onefile.jl"), a1 * b * use1)
+                write(joinpath(dn, "a.jl"), a1)
+                write(joinpath(dn, "b.jl"), b)
+                write(joinpath(dn, "use.jl"), use1)
+
+                dnorder = joinpath(testdir, "StructNewUsesOrder", "src")
+                mkpath(dnorder)
+                ordermain(files...) = "module StructNewUsesOrder\n$(join(("include(\"$f.jl\")\n" for f in files)))end\n"
+                write(joinpath(dnorder, "StructNewUsesOrder.jl"), ordermain("a", "use"))
+                write(joinpath(dnorder, "a.jl"), a1)
+                write(joinpath(dnorder, "use.jl"), "\n")
+                sleep(mtimedelay)
+                @eval using StructNewUses, StructNewUsesOrder
+                sleep(mtimedelay)
+
+                write(joinpath(dn, "onefile.jl"), a2 * b * use2)
+                write(joinpath(dn, "a.jl"), a2)
+                write(joinpath(dn, "use.jl"), use2)
+                yry(; files=map(f -> joinpath(dn, f), ("onefile.jl", "a.jl", "use.jl")))
+                check(StructNewUses.OneFile)
+                check(StructNewUses)
+
+                # A file whose `include` was added during the session is evaluated after the
+                # files that were already tracked, so `newmethod` is evaluated before `B` is rebuilt.
+                write(joinpath(dnorder, "b.jl"), b)
+                write(joinpath(dnorder, "StructNewUsesOrder.jl"), ordermain("a", "b", "use"))
+                @yry()
+                @test getlatest(StructNewUsesOrder, :B) isa Type
+                write(joinpath(dnorder, "a.jl"), a2)
+                write(joinpath(dnorder, "use.jl"), "newmethod(b::B; kw::B=b) = 3\n")
+                yry(; files=map(f -> joinpath(dnorder, f), ("a.jl", "use.jl")))
+                x = calllatest(StructNewUsesOrder, :B, calllatest(StructNewUsesOrder, :A, 1, 2))
+                @test calllatest(StructNewUsesOrder, :newmethod, x) == 3
+                @test nmethods(StructNewUsesOrder, :newmethod) == 1
+            finally
+                foreach(rm_precompile, ("StructNewUses", "StructNewUsesOrder"))
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (failed extraction)")
         @testset "struct revision (failed extraction)" begin
             # A file whose signatures cannot be extracted is reported under its own name

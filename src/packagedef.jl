@@ -1805,17 +1805,52 @@ struct ReevalInfo
     ) = new(reeval, mod, exs_infos, rex, pkgdata, file)
 end
 
-function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reeval_list::IdSet{Union{Method,Type}}, world::UInt, worker_ps::AbstractVector)
-    reeval_infos = ReevalInfo[]
-    # Names of the types in `reeval_list`, all of which are bound at `world`. A `TypeInfo`
-    # outside this set cannot match; skipping it avoids reading, at `world`, a binding
-    # created later in this revision (a backdated-const access).
-    reeval_typenames = Set{Tuple{Module,Symbol}}()
+# Names of the types in `reeval_list`, all of which are bound at the revision's `world`.
+function reeval_typenames(reeval_list::IdSet{Union{Method,Type}})
+    typenames = Set{Tuple{Module,Symbol}}()
     for reeval in reeval_list
         reeval isa Type || continue
         dt = Base.unwrap_unionall(reeval)
-        dt isa DataType && push!(reeval_typenames, (dt.name.module, dt.name.name))
+        dt isa DataType && push!(typenames, (dt.name.module, dt.name.name))
     end
+    return typenames
+end
+
+# The type in `reeval_list` that `typeinfo` defines, or `nothing`. `typenames` is
+# `reeval_typenames(reeval_list)`: a `TypeInfo` outside this set cannot match, and skipping
+# it avoids reading, at `world`, a binding created later in this revision (a
+# backdated-const access).
+function reeval_type(typeinfo::TypeInfo, typenames::Set{Tuple{Module,Symbol}},
+                     reeval_list::IdSet{Union{Method,Type}}, world::UInt)
+    tn = typeinfo.typname
+    (tn.module, tn.name) in typenames || return nothing
+    Base.invoke_in_world(world, isdefinedglobal, tn.module, tn.name) || return nothing
+    typ = Base.invoke_in_world(world, getglobal, tn.module, tn.name)
+    return typ isa Type && typ in reeval_list ? typ : nothing
+end
+
+# The methods defined after `world` whose signatures name a type in `handled_types`. Such a
+# method was evaluated in this revision before the type it uses was replaced.
+function outdated_new_methods(handled_types::IdSet{Type}, world::UInt)
+    outdated = IdSet{Method}()
+    isempty(handled_types) && return outdated
+    typenames = [(Base.unwrap_unionall(T)::DataType).name for T in handled_types]
+    methodtable = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
+    Base.visit(methodtable) do method
+        method.primary_world > world || return
+        any(tn -> is_with_oldtypename(method.sig, tn), typenames) && push!(outdated, method)
+    end
+    return outdated
+end
+
+function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reeval_list::IdSet{Union{Method,Type}},
+                            handled_types::IdSet{Type}, world::UInt, worker_ps::AbstractVector)
+    reeval_infos = ReevalInfo[]
+    typenames = reeval_typenames(reeval_list)
+    # Which methods to look for, and the world in which each group exists
+    lookups = Tuple{UInt,IdSet}[(world, reeval_list)]
+    outdated = outdated_new_methods(handled_types, world)
+    isempty(outdated) || push!(lookups, (Base.get_world_counter(), outdated))
 
     # N.B. This traverse could become expensive when Revise tracked code becomes large
     # We could optimize this part by preparing a `CodeTracking.ex_info` cache that incorporates
@@ -1830,26 +1865,21 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
                     for exinfo in exinfos
                         if exinfo isa SigInfo
                             mt, sig = exinfo
-                            ret = Base._methods_by_ftype(sig, mt, -1, world)
-                            isempty(ret) && continue
-                            for match in ret
-                                # `ret` also holds the more specific methods that intersect `sig`; only the
-                                # method `rex` defines has a signature type-equal to `sig`.
-                                method = match.method
-                                if method in reeval_list && sig <: method.sig && method.sig <: sig
-                                    push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
-                                    break
+                            for (lookup_world, candidates) in lookups
+                                ret = Base._methods_by_ftype(sig, mt, -1, lookup_world)
+                                for match in ret
+                                    # `ret` also holds the more specific methods that intersect `sig`; only the
+                                    # method `rex` defines has a signature type-equal to `sig`.
+                                    method = match.method
+                                    if method in candidates && sig <: method.sig && method.sig <: sig
+                                        push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
+                                        break
+                                    end
                                 end
                             end
-                        else exinfo::TypeInfo
-                            typeinfo = exinfo
-                            (typeinfo.typname.module, typeinfo.typname.name) in reeval_typenames || continue
-                            if Base.invoke_in_world(world, isdefinedglobal, typeinfo.typname.module, typeinfo.typname.name)
-                                typ = Base.invoke_in_world(world, getglobal, typeinfo.typname.module, typeinfo.typname.name)
-                                if typ isa Type && typ in reeval_list
-                                    push!(reeval_infos, ReevalInfo(typ, mod, exs_infos, rex, pkgdata, file))
-                                end
-                            end
+                        else
+                            typ = reeval_type(exinfo::TypeInfo, typenames, reeval_list, world)
+                            typ === nothing || push!(reeval_infos, ReevalInfo(typ, mod, exs_infos, rex, pkgdata, file))
                         end
                     end
                 end
@@ -2222,7 +2252,8 @@ end
 # stored record is being replaced wholesale because an expression evaluated in this
 # pass `include`s it (a first-time file, or one whose record could not be trusted);
 # every expression of such a file is evaluated (`:eval`), whatever the package's
-# revision mode.
+# revision mode. `edited` is `false` for a file that is in the pass only to rebuild types
+# that depend on a revised one (see `add_dependent_types!`).
 #
 # `pending` holds, per module, the expressions not yet evaluated successfully, in
 # source order; a module is dropped once all of its expressions succeed. `round` is
@@ -2234,6 +2265,7 @@ mutable struct RevisionEntry
     const idx::Int
     const mod_exs_infos::ModuleExprsInfos
     const included::Bool
+    const edited::Bool
     const pending::Dict{Module,Vector{RelocatableExpr}}
     round::Int
     err::Any
@@ -2244,13 +2276,15 @@ function RevisionEntry(pkgdata::PkgData, file::AbstractString, idx::Int, mod_exs
     for (mod, exs_infos) in mod_exs_infos
         pending[mod] = collect(keys(exs_infos))
     end
-    return RevisionEntry(pkgdata, String(file), idx, mod_exs_infos, included, pending, 0, nothing, nothing)
+    return RevisionEntry(pkgdata, String(file), idx, mod_exs_infos, included, true, pending, 0, nothing, nothing)
 end
 
 # The evaluation stage of `_revise`: the files to evaluate, in order, and the
-# state the deletion stage built.
+# state the deletion stage built. `dependents` holds the unchanged expressions that define
+# types in `reeval_list`.
 mutable struct RevisionPass
     const worklist::Vector{RevisionEntry}
+    const dependents::Set{Tuple{Module,RelocatableExpr}}
     const revision_errors::Vector{Tuple{PkgData,String}}
     const reeval_list::IdSet{Union{Method,Type}}
     const handled_types::IdSet{Type}
@@ -2261,7 +2295,47 @@ mutable struct RevisionPass
     interrupt::Bool
 end
 RevisionPass(revision_errors, reeval_list, handled_types, world, predictions, throw) =
-    RevisionPass(RevisionEntry[], revision_errors, reeval_list, handled_types, world, predictions, throw, 0, false)
+    RevisionPass(RevisionEntry[], Set{Tuple{Module,RelocatableExpr}}(), revision_errors, reeval_list, handled_types, world, predictions, throw, 0, false)
+
+# Schedule the re-evaluation of the types in `pass.reeval_list` whose own definitions are
+# unchanged. Evaluating each at its place among the edited expressions ensures that new code
+# later in the order (a method, a field type, a `const`) uses the rebuilt type. The
+# expressions keep their recorded signatures and types, from which `redefine_bindings!`
+# finds the outdated methods to delete; it also evaluates these expressions again, which
+# keeps the type unless something it depends on has changed since.
+# Files outside the pass get an entry holding just these expressions.
+function add_dependent_types!(pass::RevisionPass)
+    (; worklist, dependents, reeval_list, world) = pass
+    typenames = reeval_typenames(reeval_list)
+    isempty(typenames) && return pass
+    for (_, pkgdata) in pkgdatas
+        for (idx, (file, fi)) in enumerate(zip(srcfiles(pkgdata), pkgdata.fileinfos))
+            pending = Dict{Module,Vector{RelocatableExpr}}()
+            for (mod, exs_infos) in fi.mod_exs_infos, (rex, exinfos) in exs_infos
+                exinfos === nothing && continue
+                any(exinfos) do exinfo
+                    exinfo isa TypeInfo && reeval_type(exinfo, typenames, reeval_list, world) !== nothing
+                end || continue
+                push!(get!(Vector{RelocatableExpr}, pending, mod), rex)
+                push!(dependents, (mod, rex))
+            end
+            (isempty(pending) || any(e -> e.pkgdata === pkgdata && e.idx == idx, worklist)) && continue
+            entry = RevisionEntry(pkgdata, file, idx, fi.mod_exs_infos, false, false, pending, 0, nothing, nothing)
+            p = findfirst(e -> pkgfileless((pkgdata, file), (e.pkgdata, e.file)), worklist)
+            insert!(worklist, something(p, length(worklist) + 1), entry)
+        end
+    end
+    return pass
+end
+
+function reeval_dependent_type(mod::Module, rex::RelocatableExpr)
+    with_logger(_debug_logger) do
+        @debug "ReevalDependentType" _group="Action" time=time() deltainfo=(mod, rex)
+        _, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
+        replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+    end
+    return nothing
+end
 
 # The files of `pkgdata` in `include` order, as indices into `pkgdata.fileinfos`, found
 # statically from the current sources (`current` holds the pending parses of files in
@@ -2361,6 +2435,7 @@ function evaluate_entry!(pass::RevisionPass, entry::RevisionEntry, p::Int)
                 exs_infos_old = get(fi.mod_exs_infos, mod, empty_exs_infos)
                 while !isempty(rexes)
                     rex = first(rexes)
+                    (mod, rex) in pass.dependents && reeval_dependent_type(mod, rex)
                     exinfos, includes = eval_rex(rex, exs_infos_old, mod; mode)
                     if exinfos !== nothing
                         exs_infos_new[rex] = exinfos
@@ -2391,7 +2466,8 @@ end
 # some expression succeeded, the failed expressions are tried again. Rounds end when
 # one makes no progress. Only then are the results recorded: the stored expressions
 # and `queue_errors` for files whose expressions all succeeded, and the errors of the
-# rest.
+# rest. Nothing is recorded for unedited files: `redefine_bindings!` evaluates their
+# expressions again and reports any error.
 function evaluate_worklist!(pass::RevisionPass)
     worklist = pass.worklist
     progress = true
@@ -2410,6 +2486,7 @@ function evaluate_worklist!(pass::RevisionPass)
         all(entry -> isempty(entry.pending), worklist) && break
     end
     for entry in worklist
+        entry.edited || continue
         (; pkgdata, file, idx, pending, err) = entry
         mod_exs_infos_new = entry.mod_exs_infos
         fi = fileinfo(pkgdata, idx)
@@ -2426,7 +2503,7 @@ function evaluate_worklist!(pass::RevisionPass)
         end
     end
     for entry in worklist
-        (isempty(entry.pending) || entry.err === nothing) && continue
+        (!entry.edited || isempty(entry.pending) || entry.err === nothing) && continue
         throw_deferred(entry.err, entry.bt)
     end
     return nothing
@@ -2594,6 +2671,7 @@ function _revise(; throw::Bool=false)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
+        __bpart__[] && add_dependent_types!(pass)
         evaluate_worklist!(pass)
         interrupt |= pass.interrupt
 
@@ -2624,7 +2702,7 @@ function _revise(; throw::Bool=false)
             end
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
-        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, world, worker_ps)
+        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
 
         # Error handling
         if interrupt
