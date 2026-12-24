@@ -761,45 +761,50 @@ function delete_missing!(
 end
 
 # issue #633: a name dropped from a module's `export` list must be un-exported,
-# otherwise modules that already did `using ThatModule` keep resolving it. This
-# needs `Base.set_binding_visibility!`, the accessor that can lower a binding's
+# otherwise modules that already did `using ThatModule` keep resolving it. Likewise, a
+# name dropped from a `public` list must not stay declared public. This needs
+# `Base.set_binding_visibility!`, the accessor that can lower a binding's
 # declared visibility to `:none`; it does not exist before Julia 1.14, where
-# retracting an export is impossible and this is a no-op.
+# retracting a declaration is impossible and this is a no-op.
 @static if isdefined(Base, :set_binding_visibility!)
     function retract_dropped_exports!(mod::Module, exs_infos_old::ExprsInfos, exs_infos_new::ExprsInfos)
-        old = exported_names(exs_infos_old)
+        old = declared_visibility(exs_infos_old)
         isempty(old) && return nothing
-        new = exported_names(exs_infos_new)
-        for name in old
-            name in new && continue
+        new = declared_visibility(exs_infos_new)
+        for (name, vis) in old
+            get(new, name, :none) === vis && continue
+            # If `name` has a new declaration, evaluating the new source applies it. Clear
+            # the old one first: Julia refuses to export a name already declared public.
             Base.set_binding_visibility!(mod, name, :none)
         end
         return nothing
     end
 
-    function exported_names(exs_infos::ExprsInfos)
-        names = Set{Symbol}()
+    # Map each name in an `export` or `public` statement to `:export` or `:public`.
+    function declared_visibility(exs_infos::ExprsInfos)
+        visibility = Dict{Symbol,Symbol}()
         for rex in keys(exs_infos)
-            add_exported_names!(names, rex.ex)
+            add_declared_visibility!(visibility, rex.ex)
         end
-        return names
+        return visibility
     end
 
     # `parse_source!` stores each top-level statement wrapped in a `:block` (and
     # conditional/`for`-`include` groups can nest further), so recurse to reach
-    # the `:export` expression.
-    function add_exported_names!(names::Set{Symbol}, @nospecialize(ex))
-        isa(ex, Expr) || return names
-        if ex.head === :export
+    # the `:export` or `:public` expression.
+    function add_declared_visibility!(visibility::Dict{Symbol,Symbol}, @nospecialize(ex))
+        isa(ex, Expr) || return visibility
+        head = ex.head
+        if head === :export || head === :public
             for a in ex.args
-                a isa Symbol && push!(names, a)
+                a isa Symbol && (visibility[a] = head)
             end
-        elseif ex.head === :block || ex.head === :toplevel
+        elseif head === :block || head === :toplevel
             for a in ex.args
-                add_exported_names!(names, a)
+                add_declared_visibility!(visibility, a)
             end
         end
-        return names
+        return visibility
     end
 else
     retract_dropped_exports!(::Module, ::ExprsInfos, ::ExprsInfos) = nothing
