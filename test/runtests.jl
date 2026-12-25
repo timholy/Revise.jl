@@ -5503,6 +5503,44 @@ end
         end
     end
 
+    do_test("includet type definitions") && @testset "includet type definitions" begin
+        # Abstract and primitive types are not data: `includet` files evaluate them too
+        file = joinpath(newtestdir(), "includet_types.jl")
+        code = """
+            module IncludetTypes
+            __revise_mode__ = :evalmeth
+            n() = 1
+            end
+            """
+        write(file, code)
+        sleep(mtimedelay)
+        includet(file)
+        sleep(mtimedelay)
+        try
+            write(file, replace(code, "n() = 1" => """
+                abstract type NewAbstract end
+                primitive type NewPrimitive 16 end
+                if true
+                    data = 1
+                    abstract type NewConditional end
+                end
+                struct NewStruct <: NewAbstract end
+                n(::NewAbstract) = 2
+                """))
+            @yry()
+            @test isempty(Revise.queue_errors)
+            M = @invokelatest getglobal(Main, :IncludetTypes)
+            latest(name) = @invokelatest getglobal(M, name)
+            @test @invokelatest(latest(:n)(@invokelatest latest(:NewStruct)())) == 2
+            @test sizeof(latest(:NewPrimitive)) == 2
+            @test isabstracttype(latest(:NewConditional))
+            @test !@invokelatest(isdefined(M, :data))
+        finally
+            empty!(Revise.queue_errors)
+            pop!(LOAD_PATH)
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (failed extraction)")
         @testset "struct revision (failed extraction)" begin
             # A file whose signatures cannot be extracted is reported under its own name

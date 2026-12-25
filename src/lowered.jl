@@ -286,6 +286,8 @@ function minimal_evaluation!(frame::Frame, mode::Symbol; eval_namespace::Bool=mo
     minimal_evaluation!(frame, mode) do @nospecialize(stmt), code::Vector{Any}
         ismeth, haseval, isinclude, isnamespace, istoplevel = categorize_stmt(stmt, code)
         isreq = ismeth | isinclude | istoplevel | (isnamespace & eval_namespace)
+        # In `:eval` mode, an expression with no required statements is evaluated as a whole
+        isreq |= (mode === :evalmeth || mode === :evalassign) && is_fieldless_typedef(stmt, code)
         return (isreq, haseval)
     end
 end
@@ -1007,28 +1009,29 @@ function typedef_callee(@nospecialize(stmt), code::Vector{Any})
     return callee
 end
 
+# Whether `callee`, from `typedef_callee`, is `Core.<name>`.
+function is_core_builtin(@nospecialize(callee), name::Symbol)
+    isa(callee, GlobalRef) && return callee.mod === Core && callee.name === name
+    isa(callee, QuoteNode) && (callee = callee.value)
+    return isdefined(Core, name) && callee === getglobal(Core, name)
+end
+
+# Whether `stmt` creates an abstract or primitive type.
+function is_fieldless_typedef(@nospecialize(stmt), code::Vector{Any})
+    callee = typedef_callee(stmt, code)
+    return is_core_builtin(callee, :_abstracttype) || is_core_builtin(callee, :_primitivetype)
+end
+
 # `true` when `stmt` is (or wraps, as the RHS of an assignment) a call to
 # `Core._typebody!`, following SSA chains to resolve the callee.
 function is_typebody_stmt(@nospecialize(stmt), code::Vector{Any})
-    callee = typedef_callee(stmt, code)
-    callee === nothing && return false
-    if isa(callee, GlobalRef)
-        return callee.mod === Core && callee.name === :_typebody!
-    end
-    isa(callee, QuoteNode) && (callee = callee.value)
-    return @static(isdefined(Core, :_typebody!) ? true : false) && callee === Core._typebody!
+    return is_core_builtin(typedef_callee(stmt, code), :_typebody!)
 end
 
 # `true` when `stmt` is (or wraps) a call to `Core.resolve_typegroup`, the
 # statement that creates the types of a struct definition or `typegroup` block.
 function is_resolve_typegroup_stmt(@nospecialize(stmt), code::Vector{Any})
-    callee = typedef_callee(stmt, code)
-    callee === nothing && return false
-    if isa(callee, GlobalRef)
-        return callee.mod === Core && callee.name === :resolve_typegroup
-    end
-    isa(callee, QuoteNode) && (callee = callee.value)
-    return @static(isdefined(Core, :resolve_typegroup) ? true : false) && callee === Core.resolve_typegroup
+    return is_core_builtin(typedef_callee(stmt, code), :resolve_typegroup)
 end
 
 # Statement filter for the prediction pass: only type-defining calls
