@@ -6595,6 +6595,128 @@ end
 
     end
 
+    do_test("Track after module replacement") && @testset "Track after module replacement" begin
+        testdir = newtestdir()
+        inner, wrapper = joinpath(testdir, "inner.jl"), joinpath(testdir, "wrapper.jl")
+        load_wrapper() = Base.include(@__MODULE__, wrapper)
+        function records(name, file)
+            pkgdata = Revise.pkgdatas[Base.PkgId(nothing, string(@__MODULE__, '.', name))]
+            return count(==(relpath(file, pkgdata)), Revise.srcfiles(pkgdata))
+        end
+
+        write(inner, """
+            f() = 1
+            Base.sin(::Val{:TrackReplaced}) = 1
+            module Inner
+            k() = 1
+            end
+            """)
+        write(wrapper, """
+            module TrackReplaced
+            module Sub
+            include("inner.jl")
+            end
+            end
+            """)
+        load_wrapper()
+        @latestworld
+        Revise.track(TrackReplaced.Sub, inner)
+        oldsub = TrackReplaced.Sub
+        # Move the definitions to other lines without revising
+        sleep(mtimedelay)
+        write(inner, "\n\n" * read(inner, String))
+        load_wrapper()
+        @latestworld
+        @test TrackReplaced.Sub !== oldsub
+        Revise.track(TrackReplaced.Sub, inner)
+        Revise.track(TrackReplaced.Sub, inner)
+        @test records("TrackReplaced.Sub", inner) == 1
+        sleep(mtimedelay)
+        write(inner, """
+            f() = 2
+            g() = 2
+            module Inner
+            k() = 2
+            end
+            """)
+        @yry()
+        @test TrackReplaced.Sub.f() == 2
+        @test TrackReplaced.Sub.g() == 2
+        @test TrackReplaced.Sub.Inner.k() == 2
+        @test !hasmethod(sin, Tuple{Val{:TrackReplaced}})
+        @test oldsub.f() == 1
+
+        # An error that came from the replaced module is cleared
+        sleep(mtimedelay)
+        write(inner, "f(::TrackReplacedArg) = 3")
+        logs, _ = Test.collect_test_logs() do
+            yry()
+        end
+        @test !isempty(Revise.queue_errors)
+        write(wrapper, """
+            module TrackReplaced
+            module Sub
+            struct TrackReplacedArg end
+            include("inner.jl")
+            end
+            end
+            """)
+        load_wrapper()
+        @latestworld
+        Revise.track(TrackReplaced.Sub, inner)
+        revise()
+        @test isempty(Revise.queue_errors)
+        sleep(mtimedelay)
+        write(inner, "f(::TrackReplacedArg) = 4")
+        @yry()
+        @test TrackReplaced.Sub.f(TrackReplaced.Sub.TrackReplacedArg()) == 4
+
+        # If the new module cannot be tracked, the old records stay usable
+        write(inner, "Base.cos(::Val{:TrackReplaced}) = 1")
+        @yry()
+        load_wrapper()
+        @latestworld
+        good = read(inner, String)
+        write(inner, "f(::TrackReplacedMissing) = 1\n" * good)
+        @test_throws "TrackReplacedMissing" Revise.track(TrackReplaced.Sub, inner)
+        write(inner, "\n\n" * good)
+        @yry()
+        @test isempty(Revise.queue_errors)
+        Revise.track(TrackReplaced.Sub, inner)
+        sleep(mtimedelay)
+        write(inner, "f() = 5")
+        @yry()
+        @test TrackReplaced.Sub.f() == 5
+        @test !hasmethod(cos, Tuple{Val{:TrackReplaced}})
+
+        # `includet` evaluates the file in the new module
+        script = joinpath(testdir, "script.jl")
+        write(script, "s() = 1")
+        write(wrapper, """
+            module TrackReplacedIncludet
+            using Revise
+            @includet "script.jl"
+            end
+            """)
+        load_wrapper()
+        load_wrapper()
+        @latestworld
+        @test TrackReplacedIncludet.s() == 1
+        sleep(mtimedelay)
+        write(script, "s() = 2")
+        @yry()
+        @test TrackReplacedIncludet.s() == 2
+
+        # Two modules of the same name, neither of which replaces the other
+        write(script, "s() = 1")
+        mod1, mod2 = Module(:TrackAnonymous), Module(:TrackAnonymous)
+        includet(mod1, script)
+        includet(mod2, script)
+        @latestworld
+        @test mod1.s() == mod2.s() == 1
+        @test records("TrackAnonymous", script) == 2
+    end
+
     do_test("Track sysimage package") && @testset "Track sysimage package" begin
         # issue #685: a package baked into a system image (e.g. with PackageCompiler.jl)
         # is already loaded at startup, so the `using` callback never fires and Revise
