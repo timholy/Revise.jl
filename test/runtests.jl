@@ -5541,6 +5541,136 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (abstract types)")
+        @testset "struct revision (abstract types)" begin
+            testdir = newtestdir()
+            dn = joinpath(testdir, "ReviseAbstract", "src")
+            mkpath(dn)
+            typesfile, usersfile = joinpath(dn, "types.jl"), joinpath(dn, "users.jl")
+            write(joinpath(dn, "ReviseAbstract.jl"), """
+                module ReviseAbstract
+                macro abstracttype(name)
+                    esc(:(abstract type \$name end))
+                end
+                include("types.jl")
+                include("users.jl")
+                end
+                """)
+            types = """
+                abstract type Top end
+                "documented"
+                abstract type Middle <: Top end
+                primitive type Prim 8 end
+                @enum Color red blue
+                @enum Shape square
+                for name in (:Looped,)
+                    @eval abstract type \$name end
+                end
+                @abstracttype FromMacro
+                """
+            write(typesfile, types)
+            write(usersfile, """
+                struct Leaf <: Middle; x::Int; end
+                struct HasTop; v::Vector{Top}; end
+                struct HasColor; c::Color; end
+                struct LoopedLeaf <: Looped end
+                struct MacroLeaf <: FromMacro end
+                Prim(x::UInt8) = reinterpret(Prim, x)
+                top(::Top) = 1
+                middle(::Middle) = 1
+                prim(::Prim) = 1
+                color(h::HasColor) = Int(h.c)
+                looped(::Looped) = 1
+                """)
+            sleep(mtimedelay)
+            @eval using ReviseAbstract
+            sleep(mtimedelay)
+            getlatest(name) = @invokelatest getglobal(ReviseAbstract, name)
+            calllatest(name, args...) = @invokelatest getlatest(name)(args...)
+            try
+                types2 = replace(types, "type Top end" => "type Top <: Number end", "Prim 8" => "Prim <: Integer 8",
+                                 "Color red" => "Color::UInt8 red", "@enum Shape square\n" => "",
+                                 "\$name end" => "\$name <: Number end", "@abstracttype FromMacro" => "abstract type FromMacro <: Number end")
+                write(typesfile, types2)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                for name in (:Middle, :Leaf, :Looped, :LoopedLeaf, :MacroLeaf)
+                    @test getlatest(name) <: Number
+                end
+                @test getlatest(:Prim) <: Integer
+                leaf = calllatest(:Leaf, 1)
+                @test calllatest(:top, leaf) == calllatest(:middle, leaf) == 1
+                @test length(@invokelatest methods(getlatest(:top))) == 1
+                @test calllatest(:HasTop, getlatest(:Top)[leaf]).v == [leaf]
+                @test calllatest(:prim, calllatest(:Prim, 0x01)) == 1
+                @test calllatest(:color, calllatest(:HasColor, getlatest(:blue))) == 1
+                @test calllatest(:looped, calllatest(:LoopedLeaf)) == 1
+                @test !@invokelatest(isdefined(ReviseAbstract, :Shape))
+
+                # An edit elsewhere in the file keeps the types
+                before = map(getlatest, (:Top, :Middle, :Leaf, :Prim))
+                write(typesfile, types2 * "extra() = 1\n")
+                @yry()
+                @test calllatest(:extra) == 1
+                @test map(getlatest, (:Top, :Middle, :Leaf, :Prim)) === before
+            finally
+                empty!(Revise.queue_errors)
+                rm_precompile("ReviseAbstract")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("Retract removed types (failed evaluation)")
+        @testset "Retract removed types (failed evaluation)" begin
+            # The revision that removes a type fails partway through the file
+            testdir = newtestdir()
+            dn = joinpath(testdir, "RetractFailed", "src")
+            mkpath(dn)
+            fn = joinpath(dn, "RetractFailed.jl")
+            source(body) = "module RetractFailed\nmodule Src\nexport Imported\nstruct Imported end\nend\n$body\nend\n"
+            write(fn, source("""
+                abstract type Removed end
+                struct RemovedStruct end
+                abstract type Imported end
+                const K = 1
+                f(::Removed) = 1
+                g(::RemovedStruct) = 1
+                h(::Imported) = 1
+                """))
+            sleep(mtimedelay)
+            @eval using RetractFailed
+            sleep(mtimedelay)
+            latest(name) = @invokelatest getglobal(RetractFailed, name)
+            fixed = """
+                using .Src: Imported
+                const K = 2
+                f(x) = 2
+                g(x) = 2
+                h(::Imported) = 2
+                """
+            try
+                write(fn, source(replace(fixed, "K = 2" => "K = undefined_name")))
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") match_mode=:any yry()
+                @test !isempty(Revise.queue_errors)
+                write(fn, source(fixed))
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test latest(:K) == 2
+                @test @invokelatest(latest(:f)(1)) == @invokelatest(latest(:g)(1)) == 2
+                @test latest(:Imported) === RetractFailed.Src.Imported
+                @test @invokelatest(latest(:h)(RetractFailed.Src.Imported())) == 2
+                @test !@invokelatest(isdefined(RetractFailed, :Removed))
+                @test !@invokelatest(isdefined(RetractFailed, :RemovedStruct))
+            finally
+                empty!(Revise.queue_errors)
+                Revise.maybe_set_prompt_color(:ok)
+                rm_precompile("RetractFailed")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (failed extraction)")
         @testset "struct revision (failed extraction)" begin
             # A file whose signatures cannot be extracted is reported under its own name
