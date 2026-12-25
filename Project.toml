@@ -25,7 +25,7 @@ Distributed = "8ba89e20-285c-5b6f-9357-94700520ee1b"
 DistributedExt = "Distributed"
 
 [compat]
-CodeTracking = "3"
+CodeTracking = "3.0.3"
 Distributed = "1"
 JuliaInterpreter = "0.11, 0.12"
 LoweredCodeUtils = "3.7"

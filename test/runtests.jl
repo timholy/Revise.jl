@@ -3727,6 +3727,93 @@ end
         rm_precompile("DupRollback")
     end
 
+    do_test("Copies of deleted methods") && @testset "Copies of deleted methods" begin
+        # On Julia 1.12+, deleting a method restores the method it had overwritten. Copies
+        # left by evaluating a definition more than once must not come back.
+        testdir = newtestdir()
+        nmethods(f) = length(methods(f))
+
+        dn = joinpath(testdir, "EvalTwice", "src"); mkpath(dn)
+        write(joinpath(dn, "EvalTwice.jl"), """
+            module EvalTwice
+            include("twice.jl")
+            include("byhand.jl")
+            include("withstruct.jl")
+            end
+            """)
+        write(joinpath(dn, "twice.jl"), "f() = 1\nf(::Int) = 2\nkw(; a=1) = a\n")
+        write(joinpath(dn, "byhand.jl"), "h() = 1\n")
+        write(joinpath(dn, "withstruct.jl"), "struct S\n    x::Int\nend\nusesS(::S) = 1\n")
+        sleep(mtimedelay)
+        @eval using EvalTwice
+        sleep(mtimedelay)
+        Base.include(EvalTwice, joinpath(dn, "twice.jl"))
+        Base.include(EvalTwice, joinpath(dn, "withstruct.jl"))
+        Core.eval(EvalTwice, :(h() = 2))
+        @latestworld
+        @test nmethods(EvalTwice.f) == 2
+        @test EvalTwice.h() == 2
+        write(joinpath(dn, "twice.jl"), "f() = 3\n")
+        write(joinpath(dn, "byhand.jl"), "\n")
+        @yry()
+        @test nmethods(EvalTwice.f) == 1
+        @test EvalTwice.f() == 3
+        @test nmethods(EvalTwice.kw) == 0
+        @test nmethods(EvalTwice.h) == 0
+        if Revise.__bpart__[]
+            write(joinpath(dn, "withstruct.jl"), "struct S\n    x::Float64\nend\nusesS(::S) = 1\n")
+            @yry()
+            @test nmethods(EvalTwice.usesS) == 1
+            @test EvalTwice.usesS(EvalTwice.S(1.0)) == 1
+        end
+
+        # Duplicates in two tracked files, both removed eventually
+        for (i, removed_first) in enumerate(("a", "b"))
+            name = Symbol(:in_two_files, i)
+            files = Dict(x => joinpath(testdir, "two_files$(i)_$x.jl") for x in ("a", "b"))
+            write(files["a"], "$name() = \"a\"\n")
+            write(files["b"], "$name() = \"b\"\n")
+            sleep(mtimedelay)
+            includet(files["a"])
+            includet(files["b"])
+            sleep(mtimedelay)
+            @latestworld
+            f = getglobal(Main, name)
+            other = removed_first == "a" ? "b" : "a"
+            write(files[removed_first], "\n")
+            @yry()
+            @test f() == other
+            write(files[other], "\n")
+            @yry()
+            @test nmethods(f) == 0
+        end
+
+        # Methods that are not copies are restored
+        if VERSION >= v"1.12"
+            dn = joinpath(testdir, "OverwrittenMethod", "src"); mkpath(dn)
+            write(joinpath(dn, "OverwrittenMethod.jl"), "module OverwrittenMethod\nf(::Int) = \"original\"\nend\n")
+            untracked = joinpath(testdir, "untracked_definition.jl")
+            tracked = joinpath(testdir, "overwriting_definitions.jl")
+            write(untracked, "overwritten_untracked() = \"original\"\n")
+            write(tracked, "OverwrittenMethod.f(::Int) = \"new\"\noverwritten_untracked() = \"new\"\n")
+            sleep(mtimedelay)
+            @eval Main using OverwrittenMethod
+            Base.include(Main, untracked)
+            includet(tracked)
+            sleep(mtimedelay)
+            @latestworld
+            @test Main.OverwrittenMethod.f(1) == "new"
+            @test Main.overwritten_untracked() == "new"
+            write(tracked, "\n")
+            @yry()
+            @test Main.OverwrittenMethod.f(1) == "original"
+            @test Main.overwritten_untracked() == "original"
+            rm_precompile("OverwrittenMethod")
+        end
+
+        rm_precompile("EvalTwice")
+    end
+
     do_test("Duplicate method warning exclusions") && @testset "Duplicate method warning exclusions" begin
         # The warning is scoped to precompilable packages: `includet`/`Main` scripts and
         # `__precompile__(false)` packages never precompile, so duplicate methods there are
@@ -6422,16 +6509,20 @@ end
             module ReviseDistributed
             using Distributed
 
+            include("twice.jl")
             f() = π
             g(::Int) = 0
             $s31474
 
             end
             """)
+        twicefile = joinpath(dn, "twice.jl")
+        write(twicefile, "h(::Int) = 0")
         sleep(mtimedelay)
         using ReviseDistributed
         sleep(mtimedelay)
         @everywhere using ReviseDistributed
+        @everywhere Base.include(ReviseDistributed, $twicefile)
         for p in allworkers
             @test remotecall_fetch(ReviseDistributed.f, p)    == π
             @test remotecall_fetch(ReviseDistributed.g, p, 1) == 0
@@ -6446,14 +6537,17 @@ end
         write(joinpath(dn, modname*".jl"), """
             module ReviseDistributed
 
+            include("twice.jl")
             f() = 3.0
             $s31474
 
             end
             """)
+        write(twicefile, "")
         @yry()
         @test_throws MethodError ReviseDistributed.g(1)
         for p in allworkers
+            @test_throws RemoteException remotecall_fetch(ReviseDistributed.h, p, 1)
             @test remotecall_fetch(ReviseDistributed.f, p) == 3.0
             @test_throws RemoteException remotecall_fetch(ReviseDistributed.g, p, 1)
         end
@@ -8294,6 +8388,11 @@ do_test("New files & Requires.jl") && @testset "New files & Requires.jl" begin
         @test !any(isequal("."), sf)
         idx = findfirst(name->occursin("yetanotherfile", name), sf)
         @test !isabspath(sf[idx])
+        # `include(fn)` makes Revise evaluate the file again, after Requires did
+        write(joinpath(sd, "yetanotherfile.jl"), "fauto2() = 2")
+        @yry()
+        @test TrackRequires.fauto2() == 2
+        @test isempty(methods(TrackRequires.fauto))
     end
 
     # Ensure it also works if the Requires dependency is pre-loaded
