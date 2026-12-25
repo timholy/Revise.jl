@@ -95,19 +95,23 @@ end
 
 #     old_types_with(oldtypename::Core.TypeName, alltypes::Base.IdSet{Type}) -> Union{Nothing, Base.IdSet{Type}}
 #
-# Find all types whose field types reference `oldtypename`.
+# Find all types whose definitions reference `oldtypename` in a field type, a parameter
+# bound, or the declared supertype.
 #
-# When a type is redefined, other types that use it as a field type also need to
-# be re-evaluated. This function traverses all known types and collects those that
-# have `oldtypename` in any of their field types.
-#
-# For example, if `Inner` is being redefined and there exists
-# `struct Outer; x::Inner; end`, then `Outer` will be included in the returned set.
+# When a type is redefined, other types that use it also need to be re-evaluated.
+# For example, if `Inner` is being redefined, then `struct Outer; x::Inner; end`,
+# `struct Param{T<:Inner} end` and `struct Vec <: AbstractVector{Inner} end` will all be
+# included in the returned set.
 #
 # See also [`old_methods_with`](@ref).
 function old_types_with(oldtypename::Core.TypeName, alltypes::Base.IdSet{Type})
     related_types = nothing
     for type in alltypes
+        if header_with_oldtypename(type, oldtypename)
+            related_types === nothing && (related_types = Base.IdSet{Type}())
+            push!(related_types, type)
+            continue
+        end
         types = fieldtypes_cached(type)
         if types !== nothing
             for ft in types
@@ -122,6 +126,13 @@ function old_types_with(oldtypename::Core.TypeName, alltypes::Base.IdSet{Type})
         end
     end
     return related_types
+end
+
+# Whether the parameter bounds or the supertype of `type` reference `oldtypename`
+function header_with_oldtypename(@nospecialize(type::Type), oldtypename::Core.TypeName)
+    dt = Base.unwrap_unionall(type)::DataType
+    return any(p -> is_with_oldtypename(p, oldtypename), dt.parameters) ||
+        is_with_oldtypename(supertype(dt), oldtypename)
 end
 
 function is_typeeq(@nospecialize(typlike))
@@ -154,6 +165,8 @@ function is_with_oldtypename(@nospecialize(typlike), oldtypename::Core.TypeName)
         return is_with_oldtypename(typlike.body, oldtypename)
     elseif typlike isa Union
         return is_with_oldtypename(typlike.a, oldtypename) || is_with_oldtypename(typlike.b, oldtypename)
+    elseif typlike isa Core.TypeofVararg
+        return isdefined(typlike, :T) && is_with_oldtypename(typlike.T, oldtypename)
     elseif typlike isa TypeVar
         return is_with_oldtypename(typlike.lb, oldtypename) || is_with_oldtypename(typlike.ub, oldtypename)
     end
