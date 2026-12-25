@@ -125,14 +125,34 @@ function pushex!(exs_infos::ExprsInfos, ex::Expr)
 end
 
 ## WatchList utilities
-Base.push!(wl::WatchList, filenameid::Pair{<:AbstractString,PkgId}) =
-    push!(wl.trackedfiles, filenameid)
+function Base.push!(wl::WatchList, (filename, id)::Pair{<:AbstractString,PkgId})
+    ids = get!(Vector{PkgId}, wl.trackedfiles, filename)
+    id in ids || push!(ids, id)
+    return wl
+end
 Base.push!(wl::WatchList, filenameid::Pair{<:AbstractString,PkgFiles}) =
     push!(wl, filenameid.first=>filenameid.second.id)
 Base.push!(wl::WatchList, filenameid::Pair{<:AbstractString,PkgData}) =
     push!(wl, filenameid.first=>filenameid.second.info)
-WatchList() = WatchList(Dict{String,PkgId}(), Dict{String,Float64}(), Dict{String,UInt64}())
+WatchList() = WatchList(Dict{String,Vector{PkgId}}(), Dict{String,Float64}(), Dict{String,UInt64}())
 Base.in(file, wl::WatchList) = haskey(wl.trackedfiles, file)
+
+# Is the file named `filename` tracked by `id`?
+istracked(wl::WatchList, filename::AbstractString, id::PkgId) =
+    haskey(wl.trackedfiles, filename) && id in wl.trackedfiles[filename]
+
+# Stop tracking the file named `filename` for `id`. Other ids may still track it.
+function untrack!(wl::WatchList, filename::AbstractString, id::PkgId)
+    istracked(wl, filename, id) || return wl
+    ids = wl.trackedfiles[filename]
+    filter!(!=(id), ids)
+    if isempty(ids)
+        delete!(wl.trackedfiles, filename)
+        delete!(wl.file_ctimes, filename)
+        delete!(wl.file_hashes, filename)
+    end
+    return wl
+end
 
 """
     success = throwto_repl(e::Exception)

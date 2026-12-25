@@ -6793,6 +6793,80 @@ end
         @test !Revise.is_replaced(Module(:Test))
     end
 
+    do_test("File tracked by several ids") && @testset "File tracked by several ids" begin
+        testdir = newtestdir()
+        # Two modules in `Main`
+        inc, script = joinpath(testdir, "inc.jl"), joinpath(testdir, "script.jl")
+        write(inc, """
+            Base.sin(::Val{:SeveralIds}) = 1
+            f() = 1
+            """)
+        write(script, """
+            module SeveralIdsA
+            include("inc.jl")
+            end
+            module SeveralIdsB
+            include("inc.jl")
+            end
+            """)
+        Base.include(@__MODULE__, script)
+        @latestworld
+        Revise.track(SeveralIdsA, inc)
+        Revise.track(SeveralIdsB, inc)
+        sleep(mtimedelay)
+        write(inc, "f() = 2")
+        @yry()
+        @test isempty(Revise.queue_errors)
+        @test SeveralIdsA.f() == SeveralIdsB.f() == 2
+        @test !hasmethod(sin, Tuple{Val{:SeveralIds}})
+        # The watch of one id can end without affecting the other's
+        idA, idB = Revise.tracked_pkgid(SeveralIdsA), Revise.tracked_pkgid(SeveralIdsB)
+        @lock Revise.revise_lock begin
+            wl = Revise.watched_files[testdir]
+            Revise.relinquish_watch(inc, idA)
+            @test !Revise.istracked(wl, "inc.jl", idA)
+            @test Revise.istracked(wl, "inc.jl", idB)
+            @test Revise.lost_watches[inc] == [inc => idA]
+        end
+        Revise.rearm_watching()
+        sleep(mtimedelay)
+        write(inc, "f() = 3")
+        @yry()
+        @test SeveralIdsA.f() == SeveralIdsB.f() == 3
+
+        # A package and `Main`
+        dn = joinpath(testdir, "SeveralIds", "src")
+        mkpath(dn)
+        write(joinpath(dn, "SeveralIds.jl"), """
+            module SeveralIds
+            include("inc.jl")
+            end
+            """)
+        write(joinpath(dn, "inc.jl"), "f_several_ids() = 1")
+        sleep(mtimedelay)
+        @eval using SeveralIds
+        includet(joinpath(dn, "inc.jl"))
+        sleep(mtimedelay)
+        write(joinpath(dn, "inc.jl"), "f_several_ids() = 2")
+        @yry()
+        @test SeveralIds.f_several_ids() == f_several_ids() == 2
+        # When the package stops including the file, it is still tracked for `Main`
+        sleep(mtimedelay)
+        write(joinpath(dn, "SeveralIds.jl"), """
+            module SeveralIds
+            end
+            """)
+        @yry()
+        @test_throws MethodError SeveralIds.f_several_ids()
+        sleep(mtimedelay)
+        write(joinpath(dn, "inc.jl"), "f_several_ids() = 3")
+        @yry()
+        @test f_several_ids() == 3
+
+        rm_precompile("SeveralIds")
+        pop!(LOAD_PATH)
+    end
+
     do_test("Track sysimage package") && @testset "Track sysimage package" begin
         # issue #685: a package baked into a system image (e.g. with PackageCompiler.jl)
         # is already loaded at startup, so the `using` callback never fires and Revise
@@ -7898,8 +7972,15 @@ do_test("Unchanged files across a path switch") && @testset "Unchanged files acr
         push!(pkgdata, file=>Revise.FileInfo(mei))
     end
 
+    # `same.jl` is also tracked by something other than the package
+    otherid = Base.PkgId(nothing, "Main.SwitchOther")
+    oldlist = Revise.watched_files[joinpath(olddir, "src")] = Revise.WatchList()
+    push!(oldlist, "same.jl"=>pkgdata, "same.jl"=>otherid, "changed.jl"=>pkgdata)
+
     try
         Revise.switch_basepath(pkgdata, newdir)
+        @test oldlist === Revise.watched_files[joinpath(olddir, "src")]
+        @test oldlist.trackedfiles == Dict("same.jl" => [otherid])
         @test Revise.basedir(pkgdata) == newdir
         @test (pkgdata, changedfile) ∈ Revise.revision_queue
         @test (pkgdata, samefile) ∉ Revise.revision_queue
@@ -8123,7 +8204,7 @@ do_test("Event-named files bypass the ctime filter") && @testset "Event-named fi
     # Simulated ctime collision: stored ctime matches current and the content
     # was never hashed, but the event names the file
     wf.file_ctimes[file] = ctime(fullpath)
-    @test Revise.scan_changed_files(dir, wf, tracked, Set([file])) == [file=>id]
+    @test Revise.scan_changed_files(dir, wf, tracked, Set([file])) == [file=>[id]]
     @test wf.file_hashes[file] == Revise.filehash(fullpath)   # hash recorded on queueing
     # A duplicate notification (same name, same ctime, same content) is absorbed
     wf.file_ctimes[file] = ctime(fullpath)
@@ -8131,7 +8212,7 @@ do_test("Event-named files bypass the ctime filter") && @testset "Event-named fi
     # Same-tick rewrite: ctime and name as before, but the content differs
     write(fullpath, "f() = 2")
     wf.file_ctimes[file] = ctime(fullpath)
-    @test Revise.scan_changed_files(dir, wf, tracked, Set([file])) == [file=>id]
+    @test Revise.scan_changed_files(dir, wf, tracked, Set([file])) == [file=>[id]]
     # An event naming only an untracked sibling leaves the unchanged file alone
     wf.file_ctimes[file] = ctime(fullpath)
     @test isempty(Revise.scan_changed_files(dir, wf, tracked, Set(["other.jl"])))
@@ -8139,7 +8220,7 @@ do_test("Event-named files bypass the ctime filter") && @testset "Event-named fi
     wf.file_ctimes[file] = ctime(fullpath)
     @test isempty(Revise.scan_changed_files(dir, wf, tracked, nothing))
     wf.file_ctimes[file] = ctime(fullpath) - 1
-    @test Revise.scan_changed_files(dir, wf, tracked, nothing) == [file=>id]
+    @test Revise.scan_changed_files(dir, wf, tracked, nothing) == [file=>[id]]
 end
 
 do_test("File vanishes during scan (issue #1142)") && @testset "File vanishes during scan (issue #1142)" begin

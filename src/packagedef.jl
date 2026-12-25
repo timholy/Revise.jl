@@ -1577,13 +1577,16 @@ function init_watching(pkgdata::PkgData, files=srcfiles(pkgdata))
             already_watching_dir = haskey(watched_files, dirfull)
             already_watching_dir || (watched_files[dirfull] = WatchList())
             watchlist = watched_files[dirfull]
-            current_id = get(watchlist.trackedfiles, basename, nothing)
-            new_id = pkgdata.info.id
-            if new_id != NOPACKAGE || current_id === nothing
-                # Allow the package id to be updated
+            id = PkgId(pkgdata)
+            tracked, trackedbyid = basename in watchlist, istracked(watchlist, basename, id)
+            if id != NOPACKAGE || !tracked
                 push!(watchlist, basename=>pkgdata)
-                # Record the current ctime as baseline so only future changes are detected
-                watchlist.file_ctimes[basename] = ctime(joinpath(dirfull, basename))
+                # Record the current ctime as baseline so only future changes are detected.
+                # If the file is being watched for another id, that id's watch may still have
+                # to detect an earlier change.
+                if !tracked || trackedbyid
+                    watchlist.file_ctimes[basename] = ctime(joinpath(dirfull, basename))
+                end
                 # On filesystems that never deliver notifications (e.g. WSL drvfs,
                 # issue #514) we must watch each file individually and poll it;
                 # directory-polling cannot detect content changes within a file.
@@ -1648,30 +1651,28 @@ end
 # Entries are protected by `revise_lock`.
 const lost_watches = Dict{String,Vector{Pair{String,PkgId}}}()
 
-# Relinquish a watch and record its tracked files for `rearm_watching`.
-# For per-file watches, `path` identifies the file and `dirname` its directory.
-function relinquish_watch(dirname::AbstractString, path::AbstractString=dirname)
+# Relinquish the watch of a directory and record its tracked files for `rearm_watching`.
+function relinquish_watch(dirname::AbstractString)
     @lock revise_lock begin
         wl = get(watched_files, dirname, nothing)
         wl === nothing && return nothing
-        entries = get!(Vector{Pair{String,PkgId}}, lost_watches, path)
-        if path == dirname
-            for (basename, id) in wl.trackedfiles
-                push!(entries, joinpath(dirname, basename) => id)
-            end
-            delete!(watched_files, dirname)
-        else
-            _, basename = splitdir(path)
-            id = get(wl.trackedfiles, basename, nothing)
-            if id === nothing
-                isempty(entries) && delete!(lost_watches, path)
-                return nothing
-            end
-            push!(entries, path => id)
-            delete!(wl.trackedfiles, basename)
-            delete!(wl.file_ctimes, basename)
-            delete!(wl.file_hashes, basename)
+        entries = get!(Vector{Pair{String,PkgId}}, lost_watches, dirname)
+        for (basename, ids) in wl.trackedfiles, id in ids
+            push!(entries, joinpath(dirname, basename) => id)
         end
+        delete!(watched_files, dirname)
+    end
+    return nothing
+end
+
+# Relinquish the watch of a single file. Each id that tracks the file has its own watch.
+function relinquish_watch(file::AbstractString, id::PkgId)
+    dirname, basename = splitdir(file)
+    @lock revise_lock begin
+        wl = get(watched_files, dirname, nothing)
+        (wl === nothing || !istracked(wl, basename, id)) && return nothing
+        push!(get!(Vector{Pair{String,PkgId}}, lost_watches, file), file => id)
+        untrack!(wl, basename, id)
     end
     return nothing
 end
@@ -1737,14 +1738,15 @@ This is generally called via a [`Revise.TaskThunk`](@ref).
             end
 
             latestfiles, stillwatching = watch_files_via_dir(dirname)  # will block here until file(s) change
-            for (file, id) in latestfiles
+            for (file, ids) in latestfiles
                 key = joinpath(dirname, file)
                 @lock revise_lock begin
                     if key in keys(user_callbacks_by_file)
                         union!(user_callbacks_queue, user_callbacks_by_file[key])
                         notify(revision_event)
                     end
-                    if id != NOPACKAGE
+                    for id in ids
+                        id == NOPACKAGE && continue
                         pkgdata = pkgdatas[id]
                         if hasfile(pkgdata, key)  # issue #228
                             push!(revision_queue, (pkgdata, relpath(key, pkgdata)))
@@ -1792,7 +1794,7 @@ function revise_file_queued(pkgdata::PkgData, filename)
     end
     record_ctime!() = @lock revise_lock begin
         wl = get(watched_files, dirfull, nothing)
-        if wl !== nothing && haskey(wl.trackedfiles, filebase)
+        if wl !== nothing && filebase in wl
             wl.file_ctimes[filebase] = ctime(file)
         end
     end
@@ -1800,7 +1802,7 @@ function revise_file_queued(pkgdata::PkgData, filename)
     # then ends without the "not an existing file" warning.
     filewatched() = @lock revise_lock begin
         wl = get(watched_files, dirfull, nothing)
-        wl !== nothing && haskey(wl.trackedfiles, filebase)
+        wl !== nothing && istracked(wl, filebase, PkgId(pkgdata))
     end
     try
         stillwatching = true
@@ -1812,7 +1814,7 @@ function revise_file_queued(pkgdata::PkgData, filename)
                         with_logger(SimpleLogger(stderr)) do
                             @warn "$file is not an existing file, Revise is not watching (watching resumes if it reappears)"
                         end
-                        relinquish_watch(dirfull, file)
+                        relinquish_watch(file, PkgId(pkgdata))
                     end
                     notify(revision_event)
                     break
@@ -1854,7 +1856,7 @@ function revise_file_queued(pkgdata::PkgData, filename)
         end
     catch
         # Release the stale registration so the watch can be rearmed.
-        relinquish_watch(dirfull, file)
+        relinquish_watch(file, PkgId(pkgdata))
         rethrow()
     end
     return
