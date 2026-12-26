@@ -4917,6 +4917,129 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (unedited files)")
+        @testset "struct revision (unedited files)" begin
+            # A struct revision must re-evaluate the dependents in files that were never
+            # edited, whatever Revise has already done with those files.
+            testdir = newtestdir()
+            function write_pkg(name; flags="", files...)
+                dn = joinpath(testdir, name, "src")
+                mkpath(dn)
+                body = join(("include(\"$f.jl\")\n" for f in keys(files)))
+                write(joinpath(dn, name * ".jl"), "$(flags)module $name\n$(body)end\n")
+                for (f, src) in files
+                    write(joinpath(dn, "$f.jl"), src)
+                end
+                return dn
+            end
+            a1, a2 = "struct A; x::Int; end\n", "struct A; x::Int; y::Int; end\n"
+            b, use = "struct B; a::A; end\n", "useb(b::B) = b.a.x\n"
+            checkuse(M, args...) = @invokelatest(M.useb(@invokelatest(M.B(@invokelatest(M.A(args...))))))
+            try
+                # Adding an `include` parses the package's other files without extracting
+                # their signatures.
+                dn = write_pkg("StructParsed"; a=a1, b, use)
+                # The files of a package that is not precompiled are parsed as it loads.
+                dnnopre = write_pkg("StructNoPrecompile"; flags="__precompile__(false)\n", a=a1, b, use)
+                # A file `include`d into two modules has a separate record for each.
+                dnmulti = write_pkg("StructMultimod"; a=a1, sub="""
+                    module M1; using ..StructMultimod: A; include("shared.jl"); end
+                    module M2; using ..StructMultimod: A; include("shared.jl"); end
+                    """)
+                write(joinpath(dnmulti, "shared.jl"), b * use)
+                sleep(mtimedelay)
+                @eval using StructParsed, StructNoPrecompile, StructMultimod
+                sleep(mtimedelay)
+
+                pkgdata = Revise.pkgdatas[Base.PkgId(StructParsed)]
+                fi = Revise.fileinfo(pkgdata, joinpath("src", "use.jl"))
+                write(joinpath(dn, "new.jl"), "new() = 1\n")
+                mainfile = joinpath(dn, "StructParsed.jl")
+                write(mainfile, replace(read(mainfile, String), "include(\"use.jl\")\n" => "include(\"use.jl\")\ninclude(\"new.jl\")\n"))
+                @yry()
+                @test StructParsed.new() == 1
+                @test fi.parsed[] && !fi.extracted[]
+                write(joinpath(dn, "a.jl"), a2)
+                @yry()
+                @test checkuse(StructParsed, 1, 2) == 1
+                @test fi.extracted[]
+
+                write(joinpath(dnnopre, "a.jl"), a2)
+                @yry()
+                @test checkuse(StructNoPrecompile, 1, 2) == 1
+
+                write(joinpath(dnmulti, "a.jl"), a2)
+                @yry()
+                for M in (StructMultimod.M1, StructMultimod.M2)
+                    b2 = @invokelatest M.B(@invokelatest StructMultimod.A(1, 2))
+                    @test @invokelatest(M.useb(b2)) == 1
+                end
+            finally
+                foreach(rm_precompile, ("StructParsed", "StructNoPrecompile", "StructMultimod"))
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("struct revision (failed extraction)")
+        @testset "struct revision (failed extraction)" begin
+            # A file whose signatures cannot be extracted is reported under its own name
+            # and does not block struct revisions elsewhere in the package.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "StructBadSigs", "src")
+                mkpath(dn)
+                write(joinpath(dn, "StructBadSigs.jl"), """
+                    module StructBadSigs
+                    const loaded = Ref(false)
+                    argtype() = loaded[] ? error("no signature") : Int
+                    include("a.jl")
+                    include("bad.jl")
+                    include("use.jl")
+                    __init__() = loaded[] = true
+                    end
+                    """)
+                write(joinpath(dn, "a.jl"), "struct A; x::Int; end\n")
+                write(joinpath(dn, "bad.jl"), "bad(::argtype()) = 1\n")
+                write(joinpath(dn, "use.jl"), "usea(a::A) = a.x\n")
+                sleep(mtimedelay)
+                @eval using StructBadSigs
+                sleep(mtimedelay)
+                pkgdata = Revise.pkgdatas[Base.PkgId(StructBadSigs)]
+                key = (pkgdata, joinpath("src", "bad.jl"))
+
+                write(joinpath(dn, "a.jl"), "struct A; x::Int; y::Int; end\n")
+                logs, _ = collect_test_logs() do
+                    yry()
+                end
+                @test collect(keys(Revise.queue_errors)) == [key]
+                @test count(l -> occursin("Failed to revise", string(l.message)) && occursin("bad.jl", string(l.message)), logs) == 1
+                @test @invokelatest(StructBadSigs.usea(@invokelatest(StructBadSigs.A(1, 2)))) == 1
+
+                # Later revisions do not report it again.
+                write(joinpath(dn, "a.jl"), "struct A; x::Int; y::Int; z::Int; end\n")
+                logs, _ = collect_test_logs() do
+                    yry(; files=(joinpath(dn, "a.jl"),))
+                end
+                @test isempty(logs)
+                @test @invokelatest(StructBadSigs.usea(@invokelatest(StructBadSigs.A(1, 2, 3)))) == 1
+
+                # `throw=true` throws it.
+                empty!(Revise.queue_errors)
+                write(joinpath(dn, "a.jl"), "struct A; x::Int; end\n")
+                @test timedwait(() -> !isempty(Revise.revision_queue), event_timeout) === :ok
+                @test_throws "failed to extract method signatures" revise(; throw=true)
+                @test @invokelatest(StructBadSigs.usea(@invokelatest(StructBadSigs.A(1)))) == 1
+            finally
+                empty!(Revise.queue_errors)
+                empty!(Revise.revision_queue)
+                Revise.maybe_set_prompt_color(:ok)
+                rm_precompile("StructBadSigs")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (issue #1022)")
         @testset "struct revision (issue #1022)" begin
             # Editing only the default value of a `@kwdef` struct (or any other change

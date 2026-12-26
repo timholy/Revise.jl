@@ -2449,7 +2449,8 @@ function _revise(; throw::Bool=false)
     new_extensions = Threads.atomic_xchg!(extensions_stale, false)
 
     @lock revise_lock begin
-        have_queue_errors = !isempty(queue_errors)
+        prior_errors = Set(keys(queue_errors))
+        have_queue_errors = !isempty(prior_errors)
 
         # Julia 1.12+: when bindings switch to a new type, we need to re-evaluate method
         # definitions using the new binding resolution.
@@ -2644,6 +2645,12 @@ function _revise(; throw::Bool=false)
                 push!(revision_queue, pkgfile)
             end
         end
+        # `extract_all_sigs!` queues the errors of files outside this revision.
+        for pkgfile in keys(queue_errors)
+            (pkgfile in prior_errors || pkgfile in revision_errors) && continue
+            throw && Base.throw(first(queue_errors[pkgfile]))
+            push!(revision_errors, pkgfile)
+        end
         errors(revision_errors)
         if !isempty(queue_errors)
             if !have_queue_errors    # only print on the first time errors occur
@@ -2798,7 +2805,7 @@ function _track(mod::Module, file::AbstractString; mode=:sigs, mapexpr::Function
             CodeTracking._pkgfiles[id] = pkgdata.info
         end
         @lock revise_lock begin
-            push!(pkgdata, relpath(file, pkgdata)=>FileInfo(mod_exs_infos; mapexpr))
+            push!(pkgdata, relpath(file, pkgdata)=>FileInfo(mod_exs_infos; mapexpr, extracted=true))
             init_watching(pkgdata, (String(file)::String,))
             pkgdatas[id] = pkgdata
         end
@@ -3113,7 +3120,7 @@ function add_definitions_from_repl(filename::String)
     mod_exs_infos = ModuleExprsInfos(Main::Module)
     parse_and_maybe_eval_source!(mod_exs_infos, src, filename, Main::Module)
     instantiate_sigs!(mod_exs_infos)
-    fi = FileInfo(mod_exs_infos)
+    fi = FileInfo(mod_exs_infos; extracted=true)
     push!(pkgdata, filename=>fi)
     return fi
 end

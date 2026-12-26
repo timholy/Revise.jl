@@ -236,9 +236,13 @@ end
 # Reading the cache to look up where something was defined is best-effort: a file whose
 # snapshot is gone has no definitions to report. The loss is raised where it matters,
 # when the file is actually being revised.
-function try_parse_from_cache!(pkgdata::PkgData, file::AbstractString)
+try_parse_from_cache!(pkgdata::PkgData, file::AbstractString) =
+    try_parse_from_cache!(() -> maybe_parse_from_cache!(pkgdata, file))
+try_parse_from_cache!(pkgdata::PkgData, file::AbstractString, fi::FileInfo) =
+    try_parse_from_cache!(() -> maybe_parse_from_cache!(pkgdata, file, fi))
+function try_parse_from_cache!(parse!::Function)
     try
-        return maybe_parse_from_cache!(pkgdata, file)
+        return parse!()
     catch err
         err isa StaleCacheError || rethrow()
         return nothing
@@ -282,38 +286,31 @@ function maybe_extract_sigs_or_queue_error!(pkgdata::PkgData, file::AbstractStri
     return fi
 end
 
-is_not_populated(fi::FileInfo) =
-    (isempty(fi.mod_exs_infos) && !fi.parsed[]) && (!isempty(fi.cachefile) || !isempty(fi.cacheexprs))
+# Extract the signatures of every file of `pkgdata` that lacks them, whether or not its
+# source has been parsed. If extraction fails for a file, its error is queued and the
+# revision that needed the signatures proceeds; the file is not tried again while the
+# error is queued.
+function extract_all_sigs!(pkgdata::PkgData)
+    for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+        (fi.extracted[] || haskey(queue_errors, (pkgdata, file))) && continue
+        try_parse_from_cache!(pkgdata, file, fi) === nothing && continue
+        maybe_extract_sigs_or_queue_error!(pkgdata, file, fi)
+    end
+    return pkgdata
+end
 
 function maybe_extract_sigs_for_meths(meths)
     for m in meths
-        methinfo = get(CodeTracking.method_info, MethodInfoKey(m), false)
-        if methinfo === false
-            pkgdata = get(pkgdatas, PkgId(m.module), nothing)
-            pkgdata === nothing && continue
-            for file in srcfiles(pkgdata)
-                fi = fileinfo(pkgdata, file)
-                if is_not_populated(fi)
-                    fi = try_parse_from_cache!(pkgdata, file)
-                    fi === nothing || instantiate_sigs!(fi.mod_exs_infos)
-                end
-            end
-        end
+        haskey(CodeTracking.method_info, MethodInfoKey(m)) && continue
+        pkgdata = get(pkgdatas, PkgId(m.module), nothing)
+        pkgdata === nothing || extract_all_sigs!(pkgdata)
     end
 end
 
 function maybe_extract_sigs_for_types(types)
     for ty in types
-        m = parentmodule(ty)
-        pkgdata = get(pkgdatas, PkgId(m), nothing)
-        pkgdata === nothing && continue
-        for file in srcfiles(pkgdata)
-            fi = fileinfo(pkgdata, file)
-            if is_not_populated(fi)
-                fi = try_parse_from_cache!(pkgdata, file)
-                fi === nothing || instantiate_sigs!(fi.mod_exs_infos)
-            end
-        end
+        pkgdata = get(pkgdatas, PkgId(parentmodule(ty)), nothing)
+        pkgdata === nothing || extract_all_sigs!(pkgdata)
     end
 end
 
