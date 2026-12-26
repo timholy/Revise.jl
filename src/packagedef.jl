@@ -1050,8 +1050,8 @@ end
     function implicit_export_source(mod::Module, n::Symbol)
         for used in ccall(:jl_module_usings, Any, (Any,), mod)::Vector{Any}
             used isa Module || continue
-            Base.isexported(used, n) || continue
-            isdefined(used, n) || continue
+            @invokelatest(Base.isexported(used, n)) || continue
+            @invokelatest(isdefined(used, n)) || continue
             return used
         end
         return nothing
@@ -1070,6 +1070,62 @@ end
     function restore_implicit_import!(mod::Module, name::Symbol)
         src = implicit_export_source(mod, name)
         src === nothing || import_binding!(mod, name, src)
+        return nothing
+    end
+
+    # Find the functions and types conflicting with a new import or assignment in `r`.
+    # Julia refuses to replace such a definition by an import (it only prints a warning) or
+    # by a non-`const` assignment, so its binding must be deleted before evaluation. Add the
+    # methods and types that use the old definition to `reeval_list`; this can extract
+    # signatures, so call this before deleting any binding (see `retract_or_defer!`).
+    function find_replaced_definitions!(
+            replaced::Set{Tuple{Module,Symbol}}, r::Retraction, removed_types::Vector{RemovedType},
+            reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type}, world::UInt,
+        )
+        (; pkgdata, mod_exs_infos_old, mod_exs_infos_new) = r
+        defaultmode = default_revise_mode(pkgdata)
+        for (mod, exs_infos_new) in mod_exs_infos_new
+            exs_infos_old = get(mod_exs_infos_old, mod, empty_exs_infos)
+            mode = revise_mode(mod, defaultmode)
+            names = Set{Symbol}()
+            for rex in keys(exs_infos_new)
+                haskey(exs_infos_old, rex) && continue
+                add_imported_names!(names, rex.ex)
+                (mode === :eval || mode === :evalassign) && add_assigned_names!(names, rex.ex)
+            end
+            for name in names
+                (mod, name) in replaced && continue
+                Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
+                val = Base.invoke_in_world(world, getglobal, mod, name)
+                if val isa Function
+                    parentmodule(val) === mod && nameof(val) === name || continue
+                    users = old_methods_with(typeof(val).name)
+                    if users !== nothing
+                        maybe_extract_sigs_for_meths(users)
+                        # Methods defined elsewhere, e.g., at the REPL, would be lost
+                        all(m -> haskey(CodeTracking.method_info, MethodInfoKey(m)), methods(val)) || continue
+                        union!(reeval_list, users)
+                    end
+                elseif val isa Type
+                    any(removed -> removed.mod === mod && removed.name === name, removed_types) || continue
+                    val in handled_types ||
+                        record_invalidations_for_type_deletion!(val, reeval_list, handled_types, all_named_types(world))
+                else
+                    continue
+                end
+                push!(replaced, (mod, name))
+            end
+        end
+        return replaced
+    end
+
+    function delete_bindings!(bindings)
+        with_logger(_debug_logger) do
+            for (mod, name) in bindings
+                @debug "DeleteBinding" _group="Action" time=time() deltainfo=(mod, name)
+                Base.delete_binding(mod, name)
+            end
+        end
         return nothing
     end
 
@@ -1101,6 +1157,9 @@ else
     retract_removed_bindings!(::Retraction, ::UInt, ::Vector{Retraction} = Retraction[]) = nothing
     delete_undefined_binding!(::Module, ::Symbol) = nothing
     retract_restored_imports!(::Retraction) = nothing
+    find_replaced_definitions!(replaced::Set{Tuple{Module,Symbol}}, ::Retraction, ::Vector{RemovedType},
+                               ::IdSet{Union{Method,Type}}, ::IdSet{Type}, ::UInt) = replaced
+    delete_bindings!(_) = nothing
 end
 
 # The names `(mod, name)` that Revise imported with `import_binding!`. Guarded by `revise_lock`.
@@ -2157,11 +2216,15 @@ end
 # stab at guessing user-intent and make the change. Because this involves
 # inference on Revise's part, we log this with an `@info`.
 #
+# The same repair applies if the edit (b') leaves no definition of the function in
+# the package, e.g. when a helper is deleted in favor of one that another module
+# exports.
+#
 # Requires binding partitions (Julia 1.12+): earlier, function bindings are
 # `const` and cannot be reassigned, and `delete_binding` does not exist.
 # This 1.12+ feature is not hidden behind a check on `__bpart__`, as that
 # focuses on type-redefinition.
-function realias_orphaned_bindings!(mod_exs_infos_new::ModuleExprsInfos,
+function realias_orphaned_bindings!(pkgdata::PkgData, mod_exs_infos_new::ModuleExprsInfos,
                                     mod_exs_infos_old::ModuleExprsInfos)
     Base.VERSION >= v"1.12.0-DEV.2047" || return nothing
     repaired = Tuple{Module,Symbol,Module}[]
@@ -2177,7 +2240,6 @@ function realias_orphaned_bindings!(mod_exs_infos_new::ModuleExprsInfos,
                 f === nothing && continue
                 added[nameof(f)] = f
             end
-            isempty(added) && continue
             # (a) functions that lost a method this revision and are now empty + module-owned
             for s in oldsigs
                 s in newsigs && continue
@@ -2187,7 +2249,14 @@ function realias_orphaned_bindings!(mod_exs_infos_new::ModuleExprsInfos,
                 parentmodule(fdel) === mod || continue    # only repair bindings this module owns
                 n = nameof(fdel)
                 fadd = get(added, n, nothing)
-                (fadd === nothing || fadd === fdel) && continue
+                fadd === fdel && continue
+                if fadd === nothing
+                    is_function_name(pkgdata, mod, n) && continue
+                    src = implicit_export_source(mod, n)
+                    src === nothing && continue
+                    fadd = @invokelatest getglobal(src, n)
+                    fadd isa Function || continue
+                end
                 # Only repair when `fadd` was implicitly in scope (an export of a module `mod`
                 # bare-`using`s, including Base/Core): that is the sole situation that can
                 # produce this shadow, so re-importing reproduces the original implicit scope.
@@ -2218,6 +2287,18 @@ function realias_orphaned_bindings!(mod_exs_infos_new::ModuleExprsInfos,
     return nothing
 end
 
+# Whether the source of `pkgdata` declares the function `name` of `mod`, possibly without
+# methods (`function name end`), or adds methods to it.
+function is_function_name(pkgdata::PkgData, mod::Module, name::Symbol)
+    names = Set{Symbol}()
+    for fi in pkgdata.fileinfos
+        for rex in keys(get(fi.mod_exs_infos, mod, empty_exs_infos))
+            add_function_names!(names, rex.ex)
+        end
+    end
+    return name in names
+end
+
 # If `n` is implicitly in scope in `mod` — an export of a module `mod` brings in via a bare
 # `using` (including the implicit `Base`/`Core`) — and that export is the function `f`, return
 # the module supplying it; otherwise `nothing`. This is precisely the condition under which an
@@ -2225,9 +2306,9 @@ end
 function implicit_import_source(mod::Module, n::Symbol, @nospecialize(f))
     for used in ccall(:jl_module_usings, Any, (Any,), mod)::Vector{Any}
         used isa Module || continue
-        Base.isexported(used, n) || continue
-        isdefined(used, n) || continue
-        getglobal(used, n) === f && return used
+        @invokelatest(Base.isexported(used, n)) || continue
+        @invokelatest(isdefined(used, n)) || continue
+        @invokelatest(getglobal(used, n)) === f && return used
     end
     return nothing
 end
@@ -2266,9 +2347,9 @@ function revise_file_now(pkgdata::PkgData, file, idx::Int)
     mod_exs_infos_new, mod_exs_infos_old = handle_deletions(pkgdata, file, idx, reeval_list, handled_types, world)
     if mod_exs_infos_new != nothing
         _, includes = eval_new!(mod_exs_infos_new, mod_exs_infos_old)
-        realias_orphaned_bindings!(mod_exs_infos_new, mod_exs_infos_old)   # issue #239
         fi = fileinfo(pkgdata, idx)
         pkgdata.fileinfos[idx] = FileInfo(mod_exs_infos_new, fi)
+        realias_orphaned_bindings!(pkgdata, mod_exs_infos_new, mod_exs_infos_old)   # issue #239
         maybe_add_includes_to_pkgdata!(pkgdata, file, includes; eval_now=true)
     end
     nothing
@@ -2547,6 +2628,8 @@ function schedule_include!(pass::RevisionPass, pkgdata::PkgData, file::AbstractS
     r = Retraction(pkgdata, file, idx, mod_exs_infos_old, mod_exs_infos_new)
     add_removed_types!(pass.removed_types, r, pass.world)
     retract_restored_imports!(r)
+    delete_bindings!(find_replaced_definitions!(Set{Tuple{Module,Symbol}}(), r, pass.removed_types,
+                                                pass.reeval_list, pass.handled_types, pass.world))
     entry = RevisionEntry(pkgdata, String(file), idx, mod_exs_infos_new, true)
     current = Dict{Tuple{String,Int},ModuleExprsInfos}()
     for e in pass.worklist
@@ -2664,7 +2747,7 @@ function evaluate_worklist!(pass::RevisionPass)
             pkgdata.fileinfos[idx] = FileInfo(mod_exs_infos_new, fi)
         end
         if isempty(pending)
-            realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
+            realias_orphaned_bindings!(pkgdata, mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
             delete!(queue_errors, (pkgdata, file))
         else
             pass.throw && Base.throw(err)
@@ -2879,15 +2962,22 @@ function _revise(; throw::Bool=false)
                 queue_errors[(pkgdata, file)] = (err, catch_backtrace())
             end
         end
-        # Retract bindings only after all deletions (see `retract_or_defer!`).
+        # Retract bindings only after all deletions (see `retract_or_defer!`), and find what
+        # is affected in every file before retracting any.
         removed_types = RemovedType[]
-        for r in retractions
+        replaced = Set{Tuple{Module,Symbol}}()
+        failed = Retraction[]
+        for stage in (
+                r -> add_removed_types!(removed_types, r, world),
+                r -> find_replaced_definitions!(replaced, r, removed_types, reeval_list, handled_types, world),
+                r -> (retract_restored_imports!(r); retract_removed_bindings!(r, world, retractions)),
+            ), r in retractions
+            r in failed && continue
             (; pkgdata, file, idx) = r
             try
-                add_removed_types!(removed_types, r, world)
-                retract_restored_imports!(r)
-                retract_removed_bindings!(r, world, retractions)
+                stage(r)
             catch err
+                push!(failed, r)
                 handle_caught(err, catch_backtrace(), "RetractFailed"; throw, file)
                 interrupt |= isa(err, InterruptException)
                 push!(revision_errors, (pkgdata, file))
@@ -2896,6 +2986,7 @@ function _revise(; throw::Bool=false)
                 finished, finished_idx, mod_exs_infos = finished[keep], finished_idx[keep], mod_exs_infos[keep]
             end
         end
+        delete_bindings!(replaced)
 
         # Do the evaluation
         pass = RevisionPass(removed_types, revision_errors, reeval_list, handled_types, world, predictions, throw)
