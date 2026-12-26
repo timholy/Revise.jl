@@ -1253,6 +1253,38 @@ function predict_changes!(
     return predictions
 end
 
+# Delete `m` and any outdated copies of it. On Julia 1.12+, a method that is overwritten
+# is kept, and deleting its replacement makes it callable again. The copies arise when a
+# definition is evaluated more than once, e.g., by `include` followed by `includet`, or by
+# Requires.jl followed by `add_require`. A restored method that is not such a copy, like
+# another package's method that `m` had overwritten, is left in place.
+function delete_method_and_copies(m::Method)
+    mt = isdefined(m, :external_mt) ? m.external_mt::MethodTable : nothing
+    Base.delete_method(m)
+    while true
+        restored = resolve_signature_method(MethodInfoKey(mt, m.sig), Base.get_world_counter())
+        restored === nothing && return nothing
+        (m.sig <: restored.sig && restored.sig <: m.sig) || return nothing
+        is_outdated_copy(restored, m) || return nothing
+        @debug "DeleteRestoredMethod" _group="Action" time=time() deltainfo=(restored.sig, MethodSummary(restored))
+        Base.delete_method(restored)
+    end
+end
+
+# Whether `restored`, which became callable when `m` was deleted, is a copy that the source
+# no longer accounts for. This holds for any method from a file with extracted signatures:
+# if the file still defines it, that definition is in `CodeTracking.method_info` and is
+# evaluated again (see `handle_method_deletion!`).
+function is_outdated_copy(restored::Method, m::Method)
+    Base.moduleroot(restored.module) === Base.moduleroot(m.module) || return false
+    restored.file === m.file && return true
+    file = fixpath(String(restored.file))
+    isabspath(file) || return false    # e.g., defined at the REPL
+    return any(allpkgdatas()) do pkgdata
+        any(idx -> pkgdata.fileinfos[idx].extracted[], fileindices(pkgdata, relpath(file, pkgdata)))
+    end
+end
+
 function handle_method_deletion!(siginfo::SigInfo, rex::RelocatableExpr,
                                  reeval_list::IdSet{Union{Method,Type}}, world::UInt)
     mt, sig = siginfo
@@ -1294,7 +1326,7 @@ function handle_method_deletion!(siginfo::SigInfo, rex::RelocatableExpr,
                 end
             end
         end
-        Base.delete_method(m)
+        delete_method_and_copies(m)
         # Remove the entries from CodeTracking data
         delete!(CodeTracking.method_info, MethodInfoKey(siginfo))
         # Remove frame from JuliaInterpreter, if applicable. Otherwise debuggers
@@ -2144,7 +2176,7 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
             # ensure that "old data" doesn't get run with "old methods"
             try
                 delete_method_on_workers(reeval, worker_ps)
-                Base.delete_method(reeval)
+                delete_method_and_copies(reeval)
             catch err
                 handle_caught(err, catch_backtrace(), "ReevalDeleteMethodFailed"; deltainfo=(reeval.sig, MethodSummary(reeval)))
             end
@@ -3678,7 +3710,16 @@ function init_worker(p::AbstractWorker)
         end
         function delete_method_by_sig(mt::Union{Nothing, Core.MethodTable}, @nospecialize sig)
             m = whichtt(mt, sig)
-            isa(m, Method) && Base.delete_method(m)
+            isa(m, Method) || return nothing
+            (; file) = m
+            root = Base.moduleroot(m.module)
+            # Also delete outdated copies (see `delete_method_and_copies`). The worker has no
+            # tracking data, so it recognizes only those from the same file.
+            while isa(m, Method) && m.file === file && Base.moduleroot(m.module) === root
+                Base.delete_method(m)
+                m = whichtt(mt, sig)
+            end
+            return nothing
         end
         # Set by the master at the start of each revision (see `record_worker_worlds`)
         global pre_revision_world::UInt = Base.get_world_counter()
