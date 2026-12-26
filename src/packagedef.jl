@@ -1848,6 +1848,18 @@ function outdated_new_methods(handled_types::IdSet{Type}, world::UInt)
     return outdated
 end
 
+# Record that the type definition `rex` failed to evaluate and that the session still has
+# the type from its last successful evaluation. Store the information about that type under
+# a key that no source expression matches. The next revision of the file then evaluates
+# `rex` as a new expression, and deletes the old type, which finds the methods and types
+# that depend on it.
+function mark_unevaluated!(exs_infos::ExprsInfos, rex::RelocatableExpr)
+    haskey(exs_infos, rex) || return exs_infos
+    exinfos = pop!(exs_infos, rex)
+    exs_infos[RelocatableExpr(Expr(:block, rex.ex))] = exinfos
+    return exs_infos
+end
+
 function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reeval_list::IdSet{Union{Method,Type}},
                             handled_types::IdSet{Type}, world::UInt, worker_ps::AbstractVector)
     reeval_infos = ReevalInfo[]
@@ -1902,8 +1914,7 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
                 replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
             catch err
                 # Re-evaluation failed, likely due to type incompatibility
-                # Clear exs_infos cache for this `rex` so that we will retry evaluation when methods become compatible
-                delete!(exs_infos, rex)
+                mark_unevaluated!(exs_infos, rex)
                 bt = catch_backtrace()
                 log_caught(err, bt, "ReevalTypeFailed"; deltainfo=(reeval,mod,rex))
                 push!(revision_errors, (pkgdata, file))

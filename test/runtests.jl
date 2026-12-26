@@ -5022,6 +5022,56 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (failed dependent)")
+        @testset "struct revision (failed dependent)" begin
+            # `Outer` cannot be rebuilt when `Inner` loses its parameter. Once it can be,
+            # the method that uses `Outer` must be updated too.
+            testdir = newtestdir()
+            dn = joinpath(testdir, "FailedDependent", "src")
+            mkpath(dn)
+            write(joinpath(dn, "FailedDependent.jl"), """
+                module FailedDependent
+                include("inner.jl")
+                include("outer.jl")
+                include("use.jl")
+                end
+                """)
+            inner, outer = joinpath(dn, "inner.jl"), joinpath(dn, "outer.jl")
+            innersrc = "struct Inner{T}; x::T; end\n"
+            write(inner, innersrc)
+            write(outer, "struct Outer; i::Inner{Int}; end\n")
+            write(joinpath(dn, "use.jl"), "use(::Outer) = 1\nmake() = Outer(Inner(1))\n")
+            sleep(mtimedelay)
+            @eval using FailedDependent
+            sleep(mtimedelay)
+            function break_outer()
+                write(inner, "struct Inner; x::Int; end\n")
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") match_mode=:any yry()
+                @test length(Revise.queue_errors) == 1
+            end
+            try
+                @test FailedDependent.use(FailedDependent.make()) == 1
+                # Restore what `Outer` needs
+                break_outer()
+                write(inner, innersrc)
+                @yry()
+                Revise.retry()
+                @test isempty(Revise.queue_errors)
+                @test @invokelatest(FailedDependent.use(@invokelatest(FailedDependent.make()))) == 1
+                # Correct the definition of `Outer`
+                break_outer()
+                write(outer, "struct Outer; i::Inner; end\n")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test @invokelatest(FailedDependent.use(@invokelatest(FailedDependent.make()))) == 1
+            finally
+                empty!(Revise.queue_errors)
+                rm_precompile("FailedDependent")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (new uses of dependents)")
         @testset "struct revision (new uses of dependents)" begin
             # `B` is redefined only because its field type `A` is. Code evaluated in the same
