@@ -4865,6 +4865,58 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (types defined in session)")
+        @testset "struct revision (types defined in session)" begin
+            # Types whose bindings postdate Revise's frozen world must be found as dependents.
+            testdir = newtestdir()
+            pair(fields) = """
+                struct Inner; $fields; end
+                struct Outer; inner::Inner; end
+                getinner(o::Outer) = o.inner
+                """
+            check(M, args...) = @invokelatest(M.getinner(@invokelatest(M.Outer(@invokelatest(M.Inner(args...)))))) isa @invokelatest(M.Inner)
+            try
+                dn = joinpath(testdir, "StructInSession", "src")
+                mkpath(dn)
+                mainfile = joinpath(dn, "StructInSession.jl")
+                incfile = joinpath(dn, "inc.jl")
+                main(body) = "module StructInSession\nmodule Added\n$(body)end\nmodule Included\n$(isempty(body) ? "" : "include(\"inc.jl\")\n")end\nend\n"
+                write(mainfile, main(""))
+                sleep(mtimedelay)
+                @eval using StructInSession
+                sleep(mtimedelay)
+
+                # Add the types, both in a tracked file and in a newly `include`d one
+                write(incfile, pair("x::Int"))
+                write(mainfile, main(pair("x::Int")))
+                @yry()
+                @test check(StructInSession.Added, 1)
+                @test check(StructInSession.Included, 1)
+
+                write(incfile, pair("x::Int; y::Int"))
+                write(mainfile, main(pair("x::Int; y::Int")))
+                yry(; files=(incfile, mainfile))
+                @test check(StructInSession.Added, 1, 2)
+                @test check(StructInSession.Included, 1, 2)
+
+                # `includet`
+                script = joinpath(testdir, "struct_includet.jl")
+                write(script, "module StructIncludet\n$(pair("x::Int"))end\n")
+                sleep(mtimedelay)
+                includet(script)
+                sleep(mtimedelay)
+                M = @invokelatest getglobal(Main, :StructIncludet)
+                @test check(M, 1)
+                write(script, "module StructIncludet\n$(pair("x::Int; y::Int"))end\n")
+                @yry()
+                @test check(M, 1, 2)
+            finally
+                rm_precompile("StructInSession")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (issue #1022)")
         @testset "struct revision (issue #1022)" begin
             # Editing only the default value of a `@kwdef` struct (or any other change
