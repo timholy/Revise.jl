@@ -1069,13 +1069,74 @@ end
 
     function restore_implicit_import!(mod::Module, name::Symbol)
         src = implicit_export_source(mod, name)
-        src === nothing && return nothing
-        Core.eval(mod, Expr(:using, Expr(:(:), Expr(:., fullname(src)...), Expr(:., name))))
+        src === nothing || import_binding!(mod, name, src)
+        return nothing
+    end
+
+    # Drop the imports made by `import_binding!` of names that `r` newly defines. Julia lets
+    # a definition shadow an implicit import, but not the explicit one that stands in for it.
+    function retract_restored_imports!(r::Retraction)
+        isempty(restored_imports) && return nothing
+        for (mod, exs_infos_new) in r.mod_exs_infos_new
+            exs_infos_old = get(r.mod_exs_infos_old, mod, empty_exs_infos)
+            names, types = Set{Symbol}(), Set{Tuple{Module,Symbol}}()
+            for (rex, exinfos) in exs_infos_new
+                haskey(exs_infos_old, rex) && continue
+                add_assigned_names!(names, rex.ex)
+                add_function_names!(names, rex.ex)
+                add_defined_types!(types, mod, rex, exinfos)
+            end
+            for (tmod, name) in types
+                tmod === mod && push!(names, name)
+            end
+            for name in names
+                (mod, name) in restored_imports || continue
+                delete!(restored_imports, (mod, name))
+                Base.delete_binding(mod, name)
+            end
+        end
         return nothing
     end
 else
     retract_removed_bindings!(::Retraction, ::UInt, ::Vector{Retraction} = Retraction[]) = nothing
     delete_undefined_binding!(::Module, ::Symbol) = nothing
+    retract_restored_imports!(::Retraction) = nothing
+end
+
+# The names `(mod, name)` that Revise imported with `import_binding!`. Guarded by `revise_lock`.
+const restored_imports = Set{Tuple{Module,Symbol}}()
+
+# Import `name` from `src`, a module that `mod` is `using` and that exports `name`, after
+# deleting a binding of `mod` that shadowed it. An explicit import is needed because
+# deletion does not bring back the implicit one on every Julia version.
+function import_binding!(mod::Module, name::Symbol, src::Module)
+    Core.eval(mod, Expr(:using, Expr(:(:), Expr(:., fullname(src)...), Expr(:., name))))
+    @lock revise_lock push!(restored_imports, (mod, name))
+    return nothing
+end
+
+# Collect the unqualified names of the functions that `ex` declares or adds methods to,
+# including definitions inside a macro call, such as `@inline f(x) = 1`.
+function add_function_names!(names::Set{Symbol}, @nospecialize(ex))
+    isa(ex, Expr) || return names
+    head = ex.head
+    if head === :function || head === :(=)
+        sig = ex.args[1]
+        while isexpr(sig, :where) || (isexpr(sig, :(::), 2) && isexpr(sig.args[1], (:call, :where)))
+            sig = (sig::Expr).args[1]
+        end
+        if isexpr(sig, :call)
+            sig = (sig::Expr).args[1]
+        elseif head === :(=)
+            return names
+        end
+        sig isa Symbol && push!(names, sig)
+    elseif head === :block || head === :toplevel || head === :macrocall
+        for a in ex.args
+            add_function_names!(names, a)
+        end
+    end
+    return names
 end
 
 # Retract now, or append to `retractions` when the caller runs retractions only after
@@ -2139,8 +2200,7 @@ function realias_orphaned_bindings!(mod_exs_infos_new::ModuleExprsInfos,
                 # See https://github.com/timholy/Revise.jl/pull/1056#discussion_r3338811301
                 try
                     Base.delete_binding(mod, n)
-                    usestmt = Expr(:using, Expr(:(:), Expr(:., fullname(src)...), Expr(:., n)))
-                    Core.eval(mod, usestmt)
+                    import_binding!(mod, n, src)
                     @debug "RealiasOrphan" _group="Action" time=time() deltainfo=(mod, n, src)
                     push!(repaired, (mod, n, src))
                 catch err
@@ -2484,7 +2544,9 @@ function schedule_include!(pass::RevisionPass, pkgdata::PkgData, file::AbstractS
     delete_for_revision(pkgdata, file, idx, mod_exs_infos_new, mod_exs_infos_old, fileok,
                         pass.reeval_list, pass.handled_types, pass.world, pass.predictions)
     mod_exs_infos_new === nothing && return nothing
-    add_removed_types!(pass.removed_types, Retraction(pkgdata, file, idx, mod_exs_infos_old, mod_exs_infos_new), pass.world)
+    r = Retraction(pkgdata, file, idx, mod_exs_infos_old, mod_exs_infos_new)
+    add_removed_types!(pass.removed_types, r, pass.world)
+    retract_restored_imports!(r)
     entry = RevisionEntry(pkgdata, String(file), idx, mod_exs_infos_new, true)
     current = Dict{Tuple{String,Int},ModuleExprsInfos}()
     for e in pass.worklist
@@ -2823,6 +2885,7 @@ function _revise(; throw::Bool=false)
             (; pkgdata, file, idx) = r
             try
                 add_removed_types!(removed_types, r, world)
+                retract_restored_imports!(r)
                 retract_removed_bindings!(r, world, retractions)
             catch err
                 handle_caught(err, catch_backtrace(), "RetractFailed"; throw, file)

@@ -1394,6 +1394,59 @@ end
         pop!(LOAD_PATH)
     end
 
+    do_test("Restore a shadowing definition") && isdefined(Base, :delete_binding) &&
+            @testset "Restore a shadowing definition" begin
+        # Removing a definition that shadows an implicit import brings back the import.
+        # It must still be possible to put the definition back.
+        testdir = newtestdir()
+        dn = joinpath(testdir, "ShadowRestore", "src")
+        mkpath(dn)
+        fn = joinpath(dn, "ShadowRestore.jl")
+        shadowsrc(body, more="") = """
+            module ShadowRestore
+            module Src
+            export Setting, Struct, Abstract, func
+            const Setting = 0
+            struct Struct end
+            abstract type Abstract end
+            func(x) = 0
+            end
+            using .Src
+            $body
+            $more
+            end
+            """
+        body = """
+            const Setting = 1
+            struct Struct; x::Int; end
+            abstract type Abstract end
+            @inline func(x::Int) = 1
+            """
+        write(fn, shadowsrc(body))
+        sleep(mtimedelay)
+        @eval using ShadowRestore
+        sleep(mtimedelay)
+        imported(name) = @invokelatest(getglobal(ShadowRestore, name)) === getglobal(ShadowRestore.Src, name)
+        names = Revise.__bpart__[] ? (:Setting, :Struct, :Abstract, :func) : (:Setting, :func)
+        @test !any(imported, names)
+        for _ in 1:2
+            # Extending `Src.func` instead of shadowing it is the repair of issue #239
+            write(fn, shadowsrc("", "Src.func(x::Int) = 2"))
+            @test_logs (:info, r"re-imported `func`") match_mode=:any yry()
+            @test isempty(Revise.queue_errors)
+            @test all(imported, names)
+            write(fn, shadowsrc(body))
+            @yry()
+            @test isempty(Revise.queue_errors)
+            @test !any(imported, names)
+            @test @invokelatest(ShadowRestore.func(1)) == 1
+            @test ShadowRestore.Src.func(1) == 0
+        end
+
+        rm_precompile("ShadowRestore")
+        pop!(LOAD_PATH)
+    end
+
     do_test("Global binding invalidation") && Base.VERSION >= v"1.14.0-DEV" &&
             @testset "Global binding invalidation" begin
         # Julia 1.14 propagates local-inference binding dependencies to compiled callers.
