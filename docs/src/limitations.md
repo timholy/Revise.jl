@@ -233,12 +233,15 @@ requires restarting Julia.
 
 ### Prior to Julia 1.14
 
-#### Removing a name from `export`
+#### Removing a name from `export` or `public`
 
 On Julia versions before 1.14, deleting a name from a module's `export` list
-leaves the name accessible in any module that had already done `using
-ThatModule`. Revise itself supports retracting exported names, but it relies on
-a Julia feature that will only become available starting with Julia 1.14
+leaves the name accessible in any module that had already done `using ThatModule`.
+Similarly, a name deleted from a `public` list is still reported as
+public by `Base.ispublic` and `names`, even if its definition was deleted too.
+Finally, moving a name from `public` to `export` fails with an error.
+Revise now supports retracting these declarations, but it relies on
+a Julia feature only in Julia 1.14 and higher
 (https://github.com/JuliaLang/julia/pull/62131).
 
 #### `include(mapexpr, filename)`

@@ -971,6 +971,47 @@ end
             @test Export633.g633() == 2          # only the export is retracted; the method remains
             @test_throws UndefVarError @eval g633()
             rm_precompile("Export633")
+
+            # `public` declarations are retracted too, and `export` can be lowered to `public`
+            write(joinpath(testdir, "PublicRetract.jl"), """
+                module PublicRetract
+                public kept, dropped, raised
+                export lowered
+                kept() = 1
+                dropped() = 2
+                raised() = 3
+                lowered() = 4
+                include("PublicRetractInc.jl")
+                end
+                """)
+            write(joinpath(testdir, "PublicRetractInc.jl"), """
+                const REMOVED = 1
+                public REMOVED
+                """)
+            sleep(mtimedelay)
+            @eval using PublicRetract
+            sleep(mtimedelay)
+            @test all(n -> Base.ispublic(PublicRetract, n), (:kept, :dropped, :raised, :lowered, :REMOVED))
+            write(joinpath(testdir, "PublicRetract.jl"), """
+                module PublicRetract
+                public kept, lowered
+                export raised
+                kept() = 1
+                dropped() = 2
+                raised() = 3
+                lowered() = 4
+                end
+                """)
+            @yry()
+            @test Base.ispublic(PublicRetract, :kept)
+            @test !Base.ispublic(PublicRetract, :dropped)
+            @test PublicRetract.dropped() == 2
+            @test Base.isexported(PublicRetract, :raised)
+            @test Base.ispublic(PublicRetract, :lowered)
+            @test !Base.isexported(PublicRetract, :lowered)
+            @test !isdefined(PublicRetract, :REMOVED)
+            @test !Base.ispublic(PublicRetract, :REMOVED)
+            rm_precompile("PublicRetract")
         end
 
         # uncoupled packages in the same directory (issue #339)
