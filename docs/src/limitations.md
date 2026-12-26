@@ -45,6 +45,25 @@ it's part of the same expression and Revise will re-evaluate the expression.
 Revise maintainers have no intention of ever "fixing" this limitation, as it would
 require adding enormous bloat to every session for very little actual benefit.
 
+#### [`includet` does not update data by default](@id includet-data)
+
+For files loaded with [`includet`](@ref), by default Revise applies changes to method
+definitions but not to assignments, including `const` declarations. For example, if you
+`includet` a file containing
+
+```julia
+const N = 2
+f() = 1
+```
+
+and then change both lines, `f` is updated but `N` keeps its old value. Revise does not
+report that the change to `N` was skipped.
+
+To have Revise evaluate these changes too, set `__revise_mode__ = :evalassign` or
+`__revise_mode__ = :eval` in the module that contains the code (`Main`, unless the file
+defines its own module); see [Configuring the revise mode](@ref). Packages use `:eval` by
+default and are not affected.
+
 #### Toplevel binding changes do not propagate
 
 While struct revision is supported, some forms of "binding revision" do not work.
