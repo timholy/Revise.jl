@@ -1073,7 +1073,7 @@ end
         return nothing
     end
 
-    # Find the functions and types whose names a new statement in `r` imports or assigns.
+    # Find the functions and types conflicting with a new import or assignment in `r`.
     # Julia refuses to replace such a definition by an import (it only prints a warning) or
     # by a non-`const` assignment, so its binding must be deleted before evaluation. Add the
     # methods and types that use the old definition to `reeval_list`; this can extract
