@@ -6034,7 +6034,10 @@ end
                     usemovable(m::Movable) = m.x + 1
                     """)
                 @yry()
-                @test isempty(Revise.duplicated_signatures)
+                # Other testsets may leave unrelated entries in `duplicated_signatures`
+                world = Base.get_world_counter()
+                @test !any(key -> Revise.resolve_signature_method(key, world).module === ReviseMove,
+                           keys(Revise.duplicated_signatures))
                 @test @invokelatest(getfield(ReviseMove, :Movable)) === M_v1
                 @test @invokelatest(ReviseMove.usemovable(@invokelatest(ReviseMove.Movable(1)))) == 2
                 @test isempty(filter(r -> r.level == Debug && r.group == "Action" &&
