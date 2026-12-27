@@ -819,14 +819,16 @@ struct Retraction
     mod_exs_infos_new::ModuleExprsInfos
 end
 
-# A type whose definition was removed from one inclusion of a file in `pkgdata`. `type` is
-# the value of `mod.name` before the revision.
+# A type whose definition was removed from the inclusion `idx` of a file in `pkgdata`. `type`
+# is the value of `mod.name` before the revision.
 struct RemovedType
     pkgdata::PkgData
+    idx::Int
     mod::Module
     name::Symbol
     type::Type
-    RemovedType(pkgdata::PkgData, mod::Module, name::Symbol, @nospecialize(type::Type)) = new(pkgdata, mod, name, type)
+    RemovedType(pkgdata::PkgData, idx::Int, mod::Module, name::Symbol, @nospecialize(type::Type)) =
+        new(pkgdata, idx, mod, name, type)
 end
 
 # Append the types that `r` removes from its file. The definition may have moved to a file
@@ -834,7 +836,7 @@ end
 # decided after evaluation; see `retract_removed_types!`.
 function add_removed_types!(removed_types::Vector{RemovedType}, r::Retraction, world::UInt)
     __bpart__[] || return removed_types
-    (; pkgdata, mod_exs_infos_old, mod_exs_infos_new) = r
+    (; pkgdata, idx, mod_exs_infos_old, mod_exs_infos_new) = r
     defaultmode = default_revise_mode(pkgdata)
     for (mod, exs_infos_old) in mod_exs_infos_old
         exs_infos_new = get(mod_exs_infos_new, mod, empty_exs_infos)
@@ -852,7 +854,7 @@ function add_removed_types!(removed_types::Vector{RemovedType}, r::Retraction, w
             Base.isgensym(name) && continue
             Base.invoke_in_world(world, isdefinedglobal, tmod, name) || continue
             T = Base.invoke_in_world(world, getglobal, tmod, name)
-            T isa Type && is_canonical_binding(T, tmod, name) && push!(removed_types, RemovedType(pkgdata, tmod, name, T))
+            T isa Type && is_canonical_binding(T, tmod, name) && push!(removed_types, RemovedType(pkgdata, idx, tmod, name, T))
         end
     end
     return removed_types
@@ -1347,10 +1349,14 @@ end
 function handle_type_deletion!(
         typeinfo::TypeInfo, reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type}, world::UInt
     )
-    oldtypename = typeinfo.typname
+    mod, name = typeinfo.typname.module, typeinfo.typname.name
+    # An earlier revision may have deleted or replaced the binding and then failed to
+    # evaluate the file, which leaves the type in the file's record
+    Base.invoke_in_world(world, isdefinedglobal, mod, name) || return reeval_list
+    oldtype = Base.invoke_in_world(world, getglobal, mod, name)
+    oldtype isa Type && is_canonical_binding(oldtype, mod, name) || return reeval_list
     with_logger(_debug_logger) do
         old_list = copy(reeval_list)
-        oldtype = Base.invoke_in_world(world, getglobal, oldtypename.module, oldtypename.name)::Type
         alltypes = all_named_types(world) # snapshot the old type universe at the revision world
         record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, alltypes)
         diff = setdiff(reeval_list, old_list)
@@ -2805,8 +2811,11 @@ function retract_removed_types!(pass::RevisionPass)
     scanned = PkgData[]
     retracted = RemovedType[]
     for removed in removed_types
-        (; pkgdata, mod, name, type) = removed
+        (; pkgdata, idx, mod, name, type) = removed
         any(other -> other.mod === mod && other.name === name, retracted) && continue
+        # A file that failed to evaluate keeps its old record, so its next revision finds
+        # the removal again
+        any(e -> e.pkgdata === pkgdata && e.idx == idx && fileinfo(pkgdata, idx).mod_exs_infos !== e.mod_exs_infos, pass.worklist) && continue
         # Skip a type that evaluation replaced, e.g., by a `const` of the same name
         (@invokelatest(isdefinedglobal(mod, name)) && @invokelatest(getglobal(mod, name)) === type) || continue
         any(pd -> pd === pkgdata, scanned) || add_defined_types!(defined, pass, pkgdata)

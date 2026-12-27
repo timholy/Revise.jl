@@ -418,6 +418,7 @@ function methods_by_execution!(
             foreach(enable, active_bp_refs)
         end
     end
+    __bpart__[] && add_fieldless_types!(exinfo, mod, lwr.args[1]::CodeInfo)
     return Pair{Any,Union{Nothing,Expr}}(ret, lwr)
 end
 methods_by_execution!(exinfo::ExInfo, mod::Module, ex::Expr; kwargs...) =
@@ -925,6 +926,26 @@ function analyze_typegroup_result!(exinfo::ExInfo, @nospecialize(result))
     result isa Tuple || return nothing
     for typ in result
         typ isa Type || continue
+        push!(exinfo.typeinfos, TypeInfo((Base.unwrap_unionall(typ)::DataType).name))
+    end
+    return exinfo
+end
+
+# Record a `TypeInfo` for each abstract or primitive type that `src` defines. No method
+# definition depends on the statements that create such a type, so they are usually not
+# interpreted, and `analyze_typebody!` does not see them.
+function add_fieldless_types!(exinfo::ExInfo, mod::Module, src::CodeInfo)
+    for stmt in src.code
+        is_fieldless_typedef(stmt, src.code) || continue
+        callstmt = isexpr(stmt, :call) ? stmt : LoweredCodeUtils.getrhs(stmt)
+        arg = (callstmt::Expr).args[3]
+        name = isa(arg, QuoteNode) ? arg.value : arg
+        name isa Symbol || continue
+        any(ti -> ti.typname.module === mod && ti.typname.name === name, exinfo.typeinfos) && continue
+        # The definition may be in a branch that was not taken
+        @invokelatest(isdefinedglobal(mod, name)) || continue
+        typ = @invokelatest getglobal(mod, name)
+        typ isa Type && is_canonical_binding(typ, mod, name) || continue
         push!(exinfo.typeinfos, TypeInfo((Base.unwrap_unionall(typ)::DataType).name))
     end
     return exinfo
