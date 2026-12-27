@@ -1296,6 +1296,12 @@ function handle_method_deletion!(siginfo::SigInfo, rex::RelocatableExpr,
     methsig = m.sig
     if sig <: methsig && methsig <: sig
         locdefs = get(CodeTracking.method_info, MethodInfoKey(siginfo), nothing)
+        # Several expressions can have defined `m`, e.g. those of a file `include`d into two
+        # modules. A previous deletion may have already handled it; check whether it's still present before going further.
+        if locdefs === nothing &&
+                resolve_signature_method(MethodInfoKey(siginfo), Base.get_world_counter()) !== m
+            return nothing
+        end
         if isa(locdefs, Vector{Tuple{LineNumberNode,Expr}})
             if length(locdefs) > 1
                 # Re-evaluate the surviving definition if the removed duplicate was live.
@@ -2786,7 +2792,8 @@ function evaluate_worklist!(pass::RevisionPass)
         end
         if isempty(pending)
             realias_orphaned_bindings!(pkgdata, mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
-            delete!(queue_errors, (pkgdata, file))
+            # Another inclusion of the same file may have failed
+            (pkgdata, file) in pass.revision_errors || delete!(queue_errors, (pkgdata, file))
         else
             pass.throw && Base.throw(err)
             push!(pass.revision_errors, (pkgdata, file))

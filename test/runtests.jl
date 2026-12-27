@@ -1750,6 +1750,50 @@ end
         @test Multimod730.B.g730(0) == 3
 
         rm_precompile("Multimod730")
+
+        # Both inclusions define the same method of an external function
+        dn = joinpath(testdir, "MultimodShared", "src")
+        mkpath(dn)
+        write(joinpath(dn, "MultimodShared.jl"), """
+            __precompile__(false)
+            module MultimodShared
+            module A
+            const OnlyA = Int
+            include("inc.jl")
+            end
+            module B
+            const OnlyB = Int
+            include("inc.jl")
+            end
+            end
+            """)
+        write(joinpath(dn, "inc.jl"), """
+            Base.sin(::Val{:MultimodShared}) = 1
+            f() = 1
+            """)
+        sleep(mtimedelay)
+        @eval using MultimodShared
+        sleep(mtimedelay)
+        write(joinpath(dn, "inc.jl"), "f() = 2")
+        @yry()
+        @test isempty(Revise.queue_errors)
+        @test !hasmethod(sin, Tuple{Val{:MultimodShared}})
+        @test MultimodShared.A.f() == MultimodShared.B.f() == 2
+        # An error in one inclusion is reported even if the other one succeeds
+        for name in ("OnlyA", "OnlyB")
+            sleep(mtimedelay)
+            write(joinpath(dn, "inc.jl"), "g(::$name) = 1")
+            logs, _ = Test.collect_test_logs() do
+                yry()
+            end
+            @test any(rec -> occursin("Failed to revise", string(rec.message)), logs)
+            @test length(Revise.queue_errors) == 1
+        end
+        sleep(mtimedelay)
+        write(joinpath(dn, "inc.jl"), "f() = 3")
+        @yry()
+        @test isempty(Revise.queue_errors)
+        @test MultimodShared.A.f() == MultimodShared.B.f() == 3
         pop!(LOAD_PATH)
     end
 
@@ -5990,6 +6034,10 @@ end
                     usemovable(m::Movable) = m.x + 1
                     """)
                 @yry()
+                # Other testsets may leave unrelated entries in `duplicated_signatures`
+                world = Base.get_world_counter()
+                @test !any(key -> Revise.resolve_signature_method(key, world).module === ReviseMove,
+                           keys(Revise.duplicated_signatures))
                 @test @invokelatest(getfield(ReviseMove, :Movable)) === M_v1
                 @test @invokelatest(ReviseMove.usemovable(@invokelatest(ReviseMove.Movable(1)))) == 2
                 @test isempty(filter(r -> r.level == Debug && r.group == "Action" &&
