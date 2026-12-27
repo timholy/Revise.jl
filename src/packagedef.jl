@@ -1297,7 +1297,7 @@ function handle_method_deletion!(siginfo::SigInfo, rex::RelocatableExpr,
     if sig <: methsig && methsig <: sig
         locdefs = get(CodeTracking.method_info, MethodInfoKey(siginfo), nothing)
         # Several expressions can have defined `m`, e.g. those of a file `include`d into two
-        # modules. Deleting `m` for the first of them removed its entry.
+        # modules. A previous deletion may have already handled it; check whether it's still present before going further.
         if locdefs === nothing &&
                 resolve_signature_method(MethodInfoKey(siginfo), Base.get_world_counter()) !== m
             return nothing
