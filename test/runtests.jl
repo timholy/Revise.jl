@@ -6646,6 +6646,31 @@ end
         @test !hasmethod(sin, Tuple{Val{:TrackReplaced}})
         @test oldsub.f() == 1
 
+        # Without another call to `track`, changes go to the old module, with a warning
+        oldsub = TrackReplaced.Sub
+        load_wrapper()
+        @latestworld
+        sleep(mtimedelay)
+        write(inner, "f() = 3")
+        logs, _ = Test.collect_test_logs() do
+            yry()
+        end
+        @latestworld
+        @test count(rec -> occursin("has since been replaced", rec.message), logs) == 1
+        @test oldsub.f() == 3
+        @test TrackReplaced.Sub.f() == 2
+        load_wrapper()       # the advice in the warning
+        @latestworld
+        Revise.track(TrackReplaced.Sub, inner)
+        sleep(mtimedelay)
+        write(inner, "f() = 4")
+        logs, _ = Test.collect_test_logs() do
+            yry()
+        end
+        @latestworld
+        @test !any(rec -> occursin("has since been replaced", rec.message), logs)
+        @test TrackReplaced.Sub.f() == 4
+
         # An error that came from the replaced module is cleared
         sleep(mtimedelay)
         write(inner, "f(::TrackReplacedArg) = 3")
@@ -6715,6 +6740,9 @@ end
         @latestworld
         @test mod1.s() == mod2.s() == 1
         @test records("TrackAnonymous", script) == 2
+
+        # A module is not replaced by a package of the same name
+        @test !Revise.is_replaced(Module(:Test))
     end
 
     do_test("Track sysimage package") && @testset "Track sysimage package" begin

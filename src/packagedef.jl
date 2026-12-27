@@ -2972,6 +2972,8 @@ function _revise(; throw::Bool=false)
             end
         end
 
+        warn_replaced_modules(parsed)
+
         # Apply the deletions
         retractions = Retraction[]
         for (pkgdata, file, idx, mod_exs_infos_new, mod_exs_infos_old, fileok) in parsed
@@ -3202,6 +3204,7 @@ revisions apply the same transform to each top-level expression.
 Tracking a file again for the same `mod` has no effect. If `mod` has been replaced by a new
 module of the same name (for example, because the file that defines it was `include`d again),
 call `track` again with the new module; `file` is then no longer tracked for the old one.
+Until you do, changes to `file` are evaluated in the old module, and `revise` prints a warning.
 
 If this produces many errors, check that you specified `mod` correctly.
 """
@@ -3293,7 +3296,26 @@ function is_replaced(mod::Module)
         val isa Module || return false
         current = val
     end
-    return current !== mod
+    # The name may also refer to an imported module, e.g. a package, which replaces nothing
+    return current !== mod && fullname(current) == fullname(mod)
+end
+
+# Warn about files in `parsed` whose changes will be evaluated in a module that has been replaced.
+function warn_replaced_modules(parsed)
+    for (pkgdata, file, idx) in parsed
+        mod = includemodule(pkgdata, idx)
+        is_replaced(mod) || continue
+        # The file may be tracked for the new module as well (see `tracking_Main_includes`)
+        any(fileindices(pkgdata, file)) do i
+            other = includemodule(pkgdata, i)
+            fullname(other) == fullname(mod) && !is_replaced(other)
+        end && continue
+        path = joinpath(basedir(pkgdata), file)
+        @warn """$path changed, but it is tracked for an old module `$mod` that has since been replaced. \
+                 The changes do not affect the current `$mod`. To apply them, load `$mod` again \
+                 and then call `Revise.track($mod, $(repr(path)))`."""
+    end
+    return nothing
 end
 
 # Remove from `CodeTracking.method_info` the locations that the records in `fileinfos` account
