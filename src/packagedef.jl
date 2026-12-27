@@ -3199,6 +3199,10 @@ it defaults to `Main`.
 If the file was loaded with `include(mapexpr, file)`, pass the same `mapexpr` so
 revisions apply the same transform to each top-level expression.
 
+Tracking a file again for the same `mod` has no effect. If `mod` has been replaced by a new
+module of the same name (for example, because the file that defines it was `include`d again),
+call `track` again with the new module; `file` is then no longer tracked for the old one.
+
 If this produces many errors, check that you specified `mod` correctly.
 """
 track(mod::Module, file::AbstractString; mode=:sigs, kwargs...) =
@@ -3213,9 +3217,17 @@ function _track(mod::Module, file::AbstractString; mode=:sigs, mapexpr::Function
     # Determine whether we're already tracking this file
     id = tracked_pkgid(mod)
     pkgdata = getpkgdata(id)
+    replaced = FileInfo[]     # records of `file` for modules that `mod` replaced
     if pkgdata !== nothing
         relfile = relpath(abspath_no_normalize(file), pkgdata)
-        hasfile(pkgdata, relfile) && return nothing
+        if hasfile(pkgdata, relfile)
+            tracked = @lock revise_lock pkgdata.fileinfos[fileindices(pkgdata, relfile)]
+            any(fi -> includemodule(fi) === mod, tracked) && return nothing
+            # `id` does not distinguish modules of the same name
+            filter!(fi -> fullname(includemodule(fi)) == fullname(mod), tracked)
+            isempty(tracked) && return nothing
+            append!(replaced, Iterators.filter(fi -> is_replaced(includemodule(fi)), tracked))
+        end
         # Use any "fixes" provided by relpath
         file = joinpath(basedir(pkgdata), relfile)
     else
@@ -3234,7 +3246,16 @@ function _track(mod::Module, file::AbstractString; mode=:sigs, mapexpr::Function
         if mode === :includet
             mode = :sigs   # we already handled evaluation in `parse_and_maybe_eval_source`
         end
-        frozen(instantiate_sigs!, mod_exs_infos; mode, kwargs...)
+        forgotten = forget_locations!(replaced)
+        try
+            frozen(instantiate_sigs!, mod_exs_infos; mode, kwargs...)
+        catch
+            # The records in `replaced` stay in use, and revising them requires the locations
+            for (key, locdefs) in forgotten
+                CodeTracking.method_info[key] = locdefs
+            end
+            rethrow()
+        end
         if !haspkgdata(id)
             # Wait a bit to see if `mod` gets initialized
             sleep(0.1)
@@ -3247,13 +3268,75 @@ function _track(mod::Module, file::AbstractString; mode=:sigs, mapexpr::Function
             CodeTracking._pkgfiles[id] = pkgdata.info
         end
         @lock revise_lock begin
-            push!(pkgdata, relpath(file, pkgdata)=>FileInfo(mod_exs_infos; mapexpr, extracted=true))
-            init_watching(pkgdata, (String(file)::String,))
+            relfile = relpath(file, pkgdata)
+            fi = FileInfo(mod_exs_infos; mapexpr, extracted=true)
+            if isempty(replaced)
+                push!(pkgdata, relfile=>fi)
+                init_watching(pkgdata, (String(file)::String,))
+            else
+                replace_records!(pkgdata, relfile, replaced, fi)
+            end
             pkgdatas[id] = pkgdata
         end
     end
     # issue #783: in `:includet` mode, return the value of the last evaluated expression
     return isdefined(pr, :ret) ? pr.ret : nothing
+end
+
+# Whether the name of `mod` now refers to a different module, as happens when the file
+# that defines `mod` is `include`d again.
+function is_replaced(mod::Module)
+    current = Base.moduleroot(mod)
+    for name in Iterators.drop(fullname(mod), 1)
+        @invokelatest(isdefinedglobal(current, name)) || return false
+        val = @invokelatest(getglobal(current, name))
+        val isa Module || return false
+        current = val
+    end
+    return current !== mod
+end
+
+# Remove from `CodeTracking.method_info` the locations that the records in `fileinfos` account
+# for, and return the original entries. A method that extends another module's function has the
+# same signature in a module and in its replacement; if both locations were listed, removing
+# the definition from the source would look like removing one of two duplicates.
+function forget_locations!(fileinfos::Vector{FileInfo})
+    forgotten = Dict{MethodInfoKey,Vector{Tuple{LineNumberNode,Expr}}}()
+    for fi in fileinfos, exs_infos in values(fi.mod_exs_infos), (rex, exinfos) in exs_infos
+        exinfos === nothing && continue
+        line = firstline(rex)
+        line === nothing && continue
+        for exinfo in exinfos
+            exinfo isa SigInfo || continue
+            key = MethodInfoKey(exinfo)
+            locdefs = get(CodeTracking.method_info, key, nothing)
+            isa(locdefs, Vector{Tuple{LineNumberNode,Expr}}) || continue
+            remaining = filter(locdef -> linediff(line, locdef[1]) == typemax(Int), locdefs)
+            length(remaining) == length(locdefs) && continue
+            get!(forgotten, key, locdefs)
+            if isempty(remaining)
+                delete!(CodeTracking.method_info, key)
+            else
+                CodeTracking.method_info[key] = remaining
+            end
+        end
+    end
+    return forgotten
+end
+
+# Put `fi` in the place of `replaced`, which are records of `file` in `pkgdata`.
+function replace_records!(pkgdata::PkgData, file::AbstractString, replaced::Vector{FileInfo}, fi::FileInfo)
+    indices = filter(i -> any(old -> old === pkgdata.fileinfos[i], replaced), fileindices(pkgdata, file))
+    if isempty(indices)    # a concurrent `revise` updated the records
+        push!(pkgdata, file=>fi)
+    else
+        pkgdata.fileinfos[first(indices)] = fi
+        deleteat!(srcfiles(pkgdata), indices[2:end])
+        deleteat!(pkgdata.fileinfos, indices[2:end])
+    end
+    # An error may have come from evaluating the file in the replaced module
+    haskey(queue_errors, (pkgdata, file)) && push!(revision_queue, (pkgdata, file))
+    return pkgdata
 end
 
 function track(file::AbstractString; kwargs...)

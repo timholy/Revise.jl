@@ -497,7 +497,8 @@ end
 
 # The module `pkgdata`'s file at index `idx` is `include`d into; with its path, this
 # is what `include_targets` reports.
-includemodule(pkgdata::PkgData, idx::Int) = first(keys(fileinfo(pkgdata, idx).mod_exs_infos))
+includemodule(pkgdata::PkgData, idx::Int) = includemodule(fileinfo(pkgdata, idx))
+includemodule(fi::FileInfo) = first(keys(fi.mod_exs_infos))
 
 # Stop watching `file` (relative to `pkgdata`). Only correct once nothing tracked
 # reads that path: the watch is per path, while `pkgdata` has one entry per inclusion.
