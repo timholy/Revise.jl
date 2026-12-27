@@ -5503,6 +5503,48 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (indirect uses)")
+        @testset "struct revision (indirect uses)" begin
+            # Uses of a revised type other than as a field or argument type
+            testdir = newtestdir()
+            dn = joinpath(testdir, "IndirectUses", "src")
+            mkpath(dn)
+            fn = joinpath(dn, "IndirectUses.jl")
+            code = """
+                module IndirectUses
+                struct A; x::Int; end
+                nargs(as::A...) = length(as)
+                struct HasVararg; as::Tuple{Vararg{A}}; end
+                struct Bounded{T<:A} end
+                abstract type AbstractBounded{T<:A} end
+                bounded() = (Bounded{A}, AbstractBounded{A})
+                struct Vec <: AbstractVector{A}; n::Int; end
+                Base.size(v::Vec) = (v.n,)
+                veclength(v::AbstractVector{A}) = length(v)
+                end
+                """
+            write(fn, code)
+            sleep(mtimedelay)
+            @eval using IndirectUses
+            sleep(mtimedelay)
+            latest(name, args...) = @invokelatest (@invokelatest getglobal(IndirectUses, name))(args...)
+            try
+                write(fn, replace(code, "x::Int" => "x::Int; y::Int"))
+                @yry()
+                @test isempty(Revise.queue_errors)
+                a = latest(:A, 1, 2)
+                @test latest(:nargs, a, a) == 2
+                @test latest(:HasVararg, (a, a)).as === (a, a)
+                @test latest(:bounded) isa Tuple
+                @test latest(:veclength, latest(:Vec, 3)) == 3
+            finally
+                empty!(Revise.queue_errors)
+                rm_precompile("IndirectUses")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     do_test("includet type definitions") && @testset "includet type definitions" begin
         # Abstract and primitive types are not data: `includet` files evaluate them too
         file = joinpath(newtestdir(), "includet_types.jl")
