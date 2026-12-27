@@ -7,7 +7,7 @@ watch parent directories, and keep track of which files in them
 should be tracked.
 
 Fields:
-- `trackedfiles`: map from basename to `PkgId` for each watched file
+- `trackedfiles`: map from basename to the `PkgId`s that track the file, for each watched file
 - `file_ctimes`: last-seen `ctime` for each tracked file, used to detect changes
 - `file_hashes`: content hash for each tracked file, recorded when the file is
   queued for revision. Disambiguates a filesystem event whose ctime matches the
@@ -15,7 +15,7 @@ Fields:
   mean either a duplicate notification or a same-tick rewrite.
 """
 mutable struct WatchList
-    trackedfiles::Dict{String,PkgId}
+    trackedfiles::Dict{String,Vector{PkgId}}
     file_ctimes::Dict{String,Float64}
     file_hashes::Dict{String,UInt64}
 end

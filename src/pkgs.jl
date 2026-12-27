@@ -500,23 +500,19 @@ end
 includemodule(pkgdata::PkgData, idx::Int) = includemodule(fileinfo(pkgdata, idx))
 includemodule(fi::FileInfo) = first(keys(fi.mod_exs_infos))
 
-# Stop watching `file` (relative to `pkgdata`). Only correct once nothing tracked
-# reads that path: the watch is per path, while `pkgdata` has one entry per inclusion.
+# Stop watching `file` (relative to `pkgdata`) for `pkgdata`. Only correct once `pkgdata` has
+# no inclusion of that path: the watch is per path, while `pkgdata` has one entry per inclusion.
 function unwatch_file!(pkgdata::PkgData, file::AbstractString)
     dir, basename = splitdir(String(file)::String)
     dirfull = joinpath(basedir(pkgdata), dir)
     @lock revise_lock begin
         wl = get(watched_files, dirfull, nothing)
-        if isa(wl, WatchList)
-            delete!(wl.trackedfiles, basename)
-            delete!(wl.file_ctimes, basename)
-            delete!(wl.file_hashes, basename)
-        end
+        isa(wl, WatchList) && untrack!(wl, basename, PkgId(pkgdata))
     end
     return nothing
 end
 
-# Is `file` (relative to `pkgdata`) registered with a directory watcher? A live
+# Is `file` (relative to `pkgdata`) registered with a watcher for `pkgdata`? A live
 # watch must be left untouched by re-registration attempts: `init_watching`
 # resets the file's ctime baseline, which is owned by the watcher task.
 function iswatched(pkgdata::PkgData, file::AbstractString)
@@ -524,7 +520,7 @@ function iswatched(pkgdata::PkgData, file::AbstractString)
     dirfull = joinpath(basedir(pkgdata), dir)
     return @lock revise_lock begin
         wl = get(watched_files, dirfull, nothing)
-        wl !== nothing && haskey(wl.trackedfiles, basename)
+        wl !== nothing && istracked(wl, basename, PkgId(pkgdata))
     end
 end
 
@@ -715,7 +711,7 @@ function queue_missing!(wf::WatchList, file::AbstractString)
     end
 end
 
-# Scan the `tracked` `name=>PkgId` pairs of directory `dirname`, returning those
+# Scan the `tracked` `name=>ids` pairs of directory `dirname`, returning those
 # whose files should be queued for revision. `changed` is the set of entry names
 # reported by the filesystem events (`nothing` if unknown).
 #
@@ -730,8 +726,8 @@ end
 # changed, keeping the failure mode "spurious no-op revision", never a missed
 # one. The timestamp sweep is unchanged for files the events did not name.
 function scan_changed_files(dirname::AbstractString, wf::WatchList, tracked, changed::Union{Nothing,Set{String}})
-    latestfiles = Pair{String,PkgId}[]
-    for (file, id) in tracked
+    latestfiles = Pair{String,Vector{PkgId}}[]
+    for (file, ids) in tracked
         fullpath = joinpath(dirname, file)
         queueit = try
             scan_tracked_file!(wf, fullpath, file, changed)
@@ -742,7 +738,7 @@ function scan_changed_files(dirname::AbstractString, wf::WatchList, tracked, cha
             vanished_error(err) || rethrow()
             queue_missing!(wf, file)
         end
-        queueit && push!(latestfiles, file=>id)
+        queueit && push!(latestfiles, file=>ids)
     end
     return latestfiles
 end
@@ -784,7 +780,7 @@ function watch_files_via_dir(dirname::AbstractString)
         wf = get(watched_files, dirname, nothing)
         wf === nothing ? nothing : (wf, collect(wf.trackedfiles))
     end
-    snap === nothing && return Pair{String,PkgId}[], false
+    snap === nothing && return Pair{String,Vector{PkgId}}[], false
     wf, tracked = snap
     return scan_changed_files(dirname, wf, tracked, changed), true
 end
@@ -975,10 +971,18 @@ function switch_basepath(pkgdata::PkgData, newpath::String)
     # Stop all associated watching tasks
     for dir in unique_dirs(srcfiles(pkgdata))
         @debug "Pkg" _group="unwatch" dir=dir
-        @lock revise_lock delete!(watched_files, joinpath(oldpath, dir))
+        olddir = joinpath(oldpath, dir)
+        @lock revise_lock if haskey(watched_files, olddir)
+            wl = watched_files[olddir]
+            for file in collect(keys(wl.trackedfiles))
+                untrack!(wl, file, PkgId(pkgdata))
+            end
+            # Files in this directory may also be tracked by something else, e.g. `includet`
+            isempty(wl.trackedfiles) && delete!(watched_files, olddir)
+        end
         # Note: if the file is revised, the task(s) will run one more time.
-        # However, because we've removed the directory from the watch list this will be a no-op,
-        # and then the tasks will be dropped.
+        # However, because the package no longer tracks files in this directory this will be a
+        # no-op, and tasks that have nothing else to watch will be dropped.
     end
     # Revise code as needed
     watchfiles = String[]
