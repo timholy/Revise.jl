@@ -3998,7 +3998,7 @@ function __init__()
     return nothing
 end
 
-const REVISE_ID = Base.PkgId(Base.UUID("295af30f-e4ad-537b-8983-00126c2a3abe"), "Revise")
+const REVISE_ID = Base.PkgId(@__MODULE__)
 function watch_package_callback(id::PkgId)
     # `Base.package_callbacks` fire immediately after module initialization, and
     # would fire on Revise itself. This is not necessary for most users, and has
