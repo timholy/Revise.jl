@@ -85,8 +85,8 @@ end
 
 # The workers that this process is the master of.
 function master_workers()
-    return [p for get_workers in workers_functions if @invokelatest(is_master_worker(get_workers))
-              for p in @invokelatest(get_workers()) if !@invokelatest(is_master_worker(p))]
+    return Any[p for get_workers in workers_functions if @invokelatest(is_master_worker(get_workers))
+                 for p in @invokelatest(get_workers()) if !@invokelatest(is_master_worker(p))]
 end
 
 # Record `expr` for replay and evaluate it in `mod` on every current worker, from the master.
@@ -2233,14 +2233,16 @@ function sig_function(@nospecialize(sig))
     return F.instance
 end
 
-# Collect the set of method signatures defined by the `SigInfo`s in `exs_infos`.
+# Collect the set of method signatures defined by the `SigInfo`s in `exs_infos`, ignoring their
+# method tables. The elements are not bare signatures because Julia would compile
+# `push!(::Set{Any}, sig)` anew for every signature.
 function sigset(exs_infos::ExprsInfos)
-    sigs = Set{Any}()
+    sigs = Set{MethodInfoKey}()
     for (_, exinfos) in exs_infos
         exinfos === nothing && continue
         for exinfo in exinfos
             exinfo isa SigInfo || continue
-            push!(sigs, exinfo.sig)
+            push!(sigs, MethodInfoKey(nothing, exinfo.sig))
         end
     end
     return sigs
@@ -2280,16 +2282,16 @@ function realias_orphaned_bindings!(pkgdata::PkgData, mod_exs_infos_new::ModuleE
             newsigs = sigset(get(mod_exs_infos_new, mod, empty_exs_infos))
             # (b) functions that gained a method this revision, indexed by name
             added = Dict{Symbol,Any}()
-            for s in newsigs
-                s in oldsigs && continue
-                f = sig_function(s)
+            for key in newsigs
+                key in oldsigs && continue
+                f = sig_function(key.sig)
                 f === nothing && continue
                 added[nameof(f)] = f
             end
             # (a) functions that lost a method this revision and are now empty + module-owned
-            for s in oldsigs
-                s in newsigs && continue
-                fdel = sig_function(s)
+            for key in oldsigs
+                key in newsigs && continue
+                fdel = sig_function(key.sig)
                 fdel === nothing && continue
                 isempty(methods(fdel)) || continue       # still has methods => not orphaned
                 parentmodule(fdel) === mod || continue    # only repair bindings this module owns
@@ -3104,7 +3106,7 @@ function _revise(; throw::Bool=false)
             throw && Base.throw(first(queue_errors[pkgfile]))
             push!(revision_errors, pkgfile)
         end
-        errors(revision_errors)
+        _errors(revision_errors)
         if !isempty(queue_errors)
             if !have_queue_errors    # only print on the first time errors occur
                 io = IOBuffer()
@@ -3260,7 +3262,7 @@ function _track(mod::Module, file::AbstractString; mode=:sigs, mapexpr::Function
         end
         forgotten = forget_locations!(replaced)
         try
-            frozen(instantiate_sigs!, mod_exs_infos; mode, kwargs...)
+            instantiate_sigs!(mod_exs_infos; mode, kwargs...)
         catch
             # The records in `replaced` stay in use, and revising them requires the locations
             for (key, locdefs) in forgotten
