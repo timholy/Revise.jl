@@ -43,6 +43,45 @@ function _precompile_()
     @warnpcfail precompile(Tuple{typeof(includet), String})
     @warnpcfail precompile(Tuple{typeof(_includet), typeof(identity), Module, String})
     @warnpcfail precompile(Tuple{typeof(track), Module, String})
+
+    # `frozen` calls its target through a runtime dispatch, so compiling an entry point does
+    # not compile the body that does the work. Every target of `frozen` needs its own directive.
+    kwcall(kws::NamedTuple, f, argtypes...) = Tuple{typeof(Core.kwfunc(f)), typeof(kws), typeof(f), argtypes...}
+    @warnpcfail precompile(kwcall((; throw=false), _revise))
+    @warnpcfail precompile(kwcall((; force=true), _revise, Module))
+    @warnpcfail precompile(Tuple{typeof(_errors), typeof(keys(queue_errors))})
+    @warnpcfail precompile(Tuple{typeof(_errors), Vector{Tuple{PkgData,String}}})
+    @warnpcfail precompile(Tuple{typeof(_retry)})
+    @warnpcfail precompile(Tuple{typeof(_track), Module})
+    @warnpcfail precompile(kwcall((; mode=:sigs), _track, Module, String))
+    @warnpcfail precompile(kwcall((; mode=:includet, skip_include=true, mapexpr=identity), _track, Module, String))
+    @warnpcfail precompile(kwcall((; mode=:sigs), instantiate_sigs!, ModuleExprsInfos))
+    @warnpcfail precompile(kwcall((; mode=:sigs, skip_include=true), instantiate_sigs!, ModuleExprsInfos))
+    @warnpcfail precompile(Tuple{typeof(queue_includes!), PkgData, PkgId})
+    @warnpcfail precompile(Tuple{typeof(eval_require_now), PkgData, Int, String, String, Module, Expr})
+    @warnpcfail precompile(Tuple{typeof(_add_callback), Function, Vector{String}, Nothing})
+    @warnpcfail precompile(Tuple{typeof(_remove_callback), Symbol})
+    @warnpcfail precompile(Tuple{typeof(_entr), Function, Vector{String}, Nothing})
+    @warnpcfail precompile(Tuple{typeof(force_reeval!), PkgData})   # via `invokelatest`
+
+    # Other calls that a revision makes through runtime dispatch
+    @warnpcfail precompile(Tuple{typeof(redefine_bindings!), Vector{Tuple{PkgData,String}},
+                             IdSet{Union{Method,Type}}, IdSet{Type}, UInt, Vector{Any}})
+    # `FileInfo` does not specialize on the type of its `mapexpr`
+    @warnpcfail precompile(kwcall((; mapexpr=identity), parse_and_maybe_eval_source, String, Module))
+    @warnpcfail precompile(kwcall((; mapexpr=identity), parse_and_maybe_eval_source!, ModuleExprsInfos, String, String, Module))
+    @warnpcfail precompile(Tuple{typeof(get!), Type{Vector{Tuple{LineNumberNode,Expr}}}, typeof(CodeTracking.method_info), MethodInfoKey})
+    @warnpcfail precompile(Tuple{typeof(setindex!), Dict{GlobalRef,GlobalRef}, GlobalRef, GlobalRef})
+
+    # Reporting an error
+    BT = Vector{Union{Ptr{Nothing},Base.InterpreterIP}}
+    @warnpcfail precompile(Tuple{typeof(throw_deferred), ReviseEvalException, BT})
+    @warnpcfail precompile(Tuple{typeof(setindex!), typeof(queue_errors), Tuple{ReviseEvalException,BT}, Tuple{PkgData,String}})
+    @warnpcfail precompile(Tuple{typeof(update_stacktrace_lineno!), Vector{Any}})
+    if isdefined(Base.CoreLogging, :showvalue)   # in the Logging stdlib on older Julia versions
+        @warnpcfail precompile(Tuple{typeof(Base.CoreLogging.showvalue), IOContext{IOBuffer}, Tuple{ReviseEvalException,Nothing}})
+    end
+
     # setindex! doesn't fully precompile, but it's still beneficial to do it
     # (it shaves off a bit of the time)
     # See https://github.com/JuliaLang/julia/pull/31466
@@ -85,6 +124,11 @@ function _precompile_()
     mfr = which(_methods_by_execution!, (Compiled, MI, Frame, Vector{Bool}))
     mbody = bodymethod(mfr)
     @warnpcfail precompile(Tuple{mbody.sig.parameters[1], Symbol, Bool, Bool, typeof(_methods_by_execution!), Compiled, MI, Frame, Vector{Bool}})
+
+    for T in (DataType, UnionAll)   # used by `sigset`
+        @warnpcfail precompile(Tuple{typeof(push!), Set{Tuple{Type}}, Tuple{T}})
+        @warnpcfail precompile(Tuple{typeof(in), Tuple{T}, Set{Tuple{Type}}})
+    end
 
     @warnpcfail precompile(Tuple{typeof(get_def), Method})
     @warnpcfail precompile(Tuple{typeof(parse_pkg_files), PkgId})

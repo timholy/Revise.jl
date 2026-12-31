@@ -9997,6 +9997,75 @@ do_test("startup precompilation") && @testset "startup precompilation" begin
     end
 end
 
+do_test("first-use precompilation") && @testset "first-use precompilation" begin
+    # `frozen` reaches the code that does the work through a runtime dispatch, so
+    # `src/precompile.jl` must list each of its targets separately. If one is missing, the
+    # first revision of every session waits while inference runs on most of Revise.
+    # Check which functions get compiled rather than how long it takes.
+    testdir = newtestdir()
+    pkgname = "FirstUse"
+    srcfile = joinpath(testdir, pkgname, "src", pkgname * ".jl")
+    mkpath(dirname(srcfile))
+    write(srcfile, """
+        module FirstUse
+        f(x::Int) = 1
+        g(x; k=1) = x + k
+        end
+        """)
+    script = joinpath(testdir, "firstuse_script.jl")
+    write(script, """
+        using Revise
+        push!(LOAD_PATH, $(repr(testdir)))
+        using FirstUse
+        srcfile = $(repr(srcfile))
+        write(srcfile, \"\"\"
+            module FirstUse
+            f(x::Int) = 2
+            h(x) = 3
+            end
+            \"\"\")
+        # Queue the file directly instead of waiting for a filesystem event
+        pkgdata = Revise.pkgdatas[Base.PkgId(FirstUse)]
+        @lock Revise.revise_lock push!(Revise.revision_queue, (pkgdata, joinpath("src", "FirstUse.jl")))
+        revise()
+        (@invokelatest FirstUse.f(1)) == 2 && (@invokelatest FirstUse.h(1)) == 3 || error("not revised")
+        isempty(methods(FirstUse.g)) || error("g was not deleted")
+        # The other entry points
+        for name in ("included.jl", "tracked.jl")
+            write(joinpath($(repr(testdir)), name), "firstuse_\$(first(name))() = 1")
+        end
+        includet(joinpath($(repr(testdir)), "included.jl"))
+        tracked = joinpath($(repr(testdir)), "tracked.jl")
+        include(tracked)
+        Revise.track(Main, tracked)
+        key = Revise.add_callback(() -> nothing, [tracked])
+        Revise.remove_callback(key)
+        Revise.errors()
+        Revise.retry()
+        print("finished")
+        """)
+    # As in "startup precompilation", use a bare executable with pkgimages enabled
+    julia = Base.julia_cmd().exec[1]
+    proj = dirname(Base.active_project())
+    tracefile = tempname()
+    try
+        cmd = `$julia --startup-file=no --project=$proj --pkgimages=yes --trace-compile=$tracefile $script`
+        @test read(cmd, String) == "finished"
+        # Select calls of named Revise functions, with or without keyword arguments. The
+        # public entry points are cheap shims, some of which `Main` calls with keywords.
+        callee = r"^(?:#=.*?=# )?precompile\(Tuple\{(?:typeof\(Core\.kwcall\), NamedTuple\{.*?\}\}?, )?typeof\(Revise\.([^)]*)\)"
+        compiled = String[]
+        for line in eachline(tracefile)
+            m = match(callee, line)
+            m === nothing || push!(compiled, m.captures[1])
+        end
+        @test isempty(setdiff(compiled, ["track", "includet", "add_callback", "remove_callback", "errors", "retry"]))
+    finally
+        rm(tracefile; force=true)
+        rm_precompile(pkgname)
+    end
+end
+
 # Issue #961: when an indirect dep has no precompile cache and Julia is started
 # with `--compiled-modules=existing`, the dep is loaded via
 # `include(Base.__toplevel__, path)`. Revise's `queue_includes!` must not rewrite

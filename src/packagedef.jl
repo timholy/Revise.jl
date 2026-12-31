@@ -2233,14 +2233,15 @@ function sig_function(@nospecialize(sig))
     return F.instance
 end
 
-# Collect the set of method signatures defined by the `SigInfo`s in `exs_infos`.
+# Collect the set of method signatures defined by the `SigInfo`s in `exs_infos`. Each is
+# wrapped in a 1-tuple: Julia would compile `push!(::Set{Any}, sig)` anew for every signature.
 function sigset(exs_infos::ExprsInfos)
-    sigs = Set{Any}()
+    sigs = Set{Tuple{Type}}()
     for (_, exinfos) in exs_infos
         exinfos === nothing && continue
         for exinfo in exinfos
             exinfo isa SigInfo || continue
-            push!(sigs, exinfo.sig)
+            push!(sigs, (exinfo.sig,))
         end
     end
     return sigs
@@ -2280,15 +2281,15 @@ function realias_orphaned_bindings!(pkgdata::PkgData, mod_exs_infos_new::ModuleE
             newsigs = sigset(get(mod_exs_infos_new, mod, empty_exs_infos))
             # (b) functions that gained a method this revision, indexed by name
             added = Dict{Symbol,Any}()
-            for s in newsigs
-                s in oldsigs && continue
+            for (s,) in newsigs
+                (s,) in oldsigs && continue
                 f = sig_function(s)
                 f === nothing && continue
                 added[nameof(f)] = f
             end
             # (a) functions that lost a method this revision and are now empty + module-owned
-            for s in oldsigs
-                s in newsigs && continue
+            for (s,) in oldsigs
+                (s,) in newsigs && continue
                 fdel = sig_function(s)
                 fdel === nothing && continue
                 isempty(methods(fdel)) || continue       # still has methods => not orphaned
