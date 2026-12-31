@@ -50,13 +50,10 @@ function _precompile_()
     @warnpcfail precompile(kwcall((; throw=false), _revise))
     @warnpcfail precompile(kwcall((; force=true), _revise, Module))
     @warnpcfail precompile(Tuple{typeof(_errors), typeof(keys(queue_errors))})
-    @warnpcfail precompile(Tuple{typeof(_errors), Vector{Tuple{PkgData,String}}})
     @warnpcfail precompile(Tuple{typeof(_retry)})
     @warnpcfail precompile(Tuple{typeof(_track), Module})
     @warnpcfail precompile(kwcall((; mode=:sigs), _track, Module, String))
     @warnpcfail precompile(kwcall((; mode=:includet, skip_include=true, mapexpr=identity), _track, Module, String))
-    @warnpcfail precompile(kwcall((; mode=:sigs), instantiate_sigs!, ModuleExprsInfos))
-    @warnpcfail precompile(kwcall((; mode=:sigs, skip_include=true), instantiate_sigs!, ModuleExprsInfos))
     @warnpcfail precompile(Tuple{typeof(queue_includes!), PkgData, PkgId})
     @warnpcfail precompile(Tuple{typeof(eval_require_now), PkgData, Int, String, String, Module, Expr})
     @warnpcfail precompile(Tuple{typeof(_add_callback), Function, Vector{String}, Nothing})
@@ -65,8 +62,6 @@ function _precompile_()
     @warnpcfail precompile(Tuple{typeof(force_reeval!), PkgData})   # via `invokelatest`
 
     # Other calls that a revision makes through runtime dispatch
-    @warnpcfail precompile(Tuple{typeof(redefine_bindings!), Vector{Tuple{PkgData,String}},
-                             IdSet{Union{Method,Type}}, IdSet{Type}, UInt, Vector{Any}})
     # `FileInfo` does not specialize on the type of its `mapexpr`
     @warnpcfail precompile(kwcall((; mapexpr=identity), parse_and_maybe_eval_source, String, Module))
     @warnpcfail precompile(kwcall((; mapexpr=identity), parse_and_maybe_eval_source!, ModuleExprsInfos, String, String, Module))
@@ -124,11 +119,6 @@ function _precompile_()
     mfr = which(_methods_by_execution!, (Compiled, MI, Frame, Vector{Bool}))
     mbody = bodymethod(mfr)
     @warnpcfail precompile(Tuple{mbody.sig.parameters[1], Symbol, Bool, Bool, typeof(_methods_by_execution!), Compiled, MI, Frame, Vector{Bool}})
-
-    for T in (DataType, UnionAll)   # used by `sigset`
-        @warnpcfail precompile(Tuple{typeof(push!), Set{Tuple{Type}}, Tuple{T}})
-        @warnpcfail precompile(Tuple{typeof(in), Tuple{T}, Set{Tuple{Type}}})
-    end
 
     @warnpcfail precompile(Tuple{typeof(get_def), Method})
     @warnpcfail precompile(Tuple{typeof(parse_pkg_files), PkgId})
